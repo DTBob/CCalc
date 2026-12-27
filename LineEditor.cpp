@@ -88,10 +88,11 @@ namespace
     }
 
     bool isBlank(char c) { return c == ' '; }
+    bool isBlank(const std::string& text) { return text.find_first_not_of(' ') == std::string::npos; }
 }
 
-LineEditor::LineEditor(Highlighter highlighter, Completer completer)
-    : highlighter_(std::move(highlighter)), completer_(std::move(completer))
+LineEditor::LineEditor(Highlighter highlighter, Completer completer, Finisher finisher)
+    : highlighter_(std::move(highlighter)), completer_(std::move(completer)), finisher_(std::move(finisher))
 {
 }
 
@@ -123,7 +124,7 @@ bool LineEditor::readLine(const std::string& prompt, std::string& line)
     if (result == Result::Cancelled)
         return false;
 
-    if (!std::ranges::all_of(line_, isBlank) && (history_.empty() || history_.back() != line_))
+    if (!isBlank(line_) && (history_.empty() || history_.back() != line_))
         history_.push_back(line_);
     line = line_;
     return true;
@@ -138,6 +139,13 @@ LineEditor::Result LineEditor::handleKey(const Key& key)
     switch (key.alt ? 0 : key.code)
     {
     case VK_RETURN:
+        // Pressing Enter out of habit after "200+" must not count as an empty line.
+        if (std::exchange(acceptedEarly_, false) && isBlank(line_))
+        {
+            line_.clear();
+            moveTo(0);
+            return Result::Editing;
+        }
         return Result::Accepted;
     case VK_TAB:
         complete(key.shift ? -1 : 1);
@@ -186,9 +194,14 @@ LineEditor::Result LineEditor::handleKey(const Key& key)
 
     // Nothing outside ASCII means anything here. Keep a marker instead of dropping
     // it, so that pasting 5 and 3 around an unusual minus sign cannot become 53.
-    if (key.character >= L' ' && key.character != 127)
-        insert(key.character < 127 ? static_cast<char>(key.character) : '?');
-    return Result::Editing;
+    if (key.character < L' ' || key.character == 127)
+        return Result::Editing;
+    const bool atEnd = cursor_ == line_.size();
+    insert(key.character < 127 ? static_cast<char>(key.character) : '?');
+    if (!atEnd || !finisher_(line_))
+        return Result::Editing;
+    acceptedEarly_ = true;
+    return Result::Accepted;
 }
 
 void LineEditor::insert(char c)

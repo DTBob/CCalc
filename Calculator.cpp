@@ -250,6 +250,33 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
     return tokens;
 }
 
+bool Calculator::readyToRun(std::string_view line)
+{
+    const std::vector<Token> tokens = tokenize(line);
+    if (tokens.empty() || !std::ranges::all_of(tokens, &std::string::empty, &Token::error))
+        return false;
+
+    const Token& last = tokens.back();
+    if (!last.command)
+        return false;
+    if (last.begin + last.length < line.size())
+        return true;  // followed by a space
+
+    const std::string_view name = line.substr(last.begin);
+    if (isLetter(name.front()))
+    {
+        return std::ranges::none_of(commands(), [&](const Command& command)
+        {
+            return (command.name.starts_with(name) && command.name != name)
+                || (command.alias.starts_with(name) && command.alias != name);
+        });
+    }
+
+    // A digit after "-" can make a negative number, and after "2e-" or "2e+" an
+    // exponent. Otherwise it is simply one more token.
+    return tokenize(std::string(line) + '0').size() == tokens.size() + 1;
+}
+
 std::vector<Calculator::Suggestion> Calculator::suggestions(std::string_view prefix)
 {
     std::vector<Suggestion> result;

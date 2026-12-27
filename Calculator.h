@@ -61,6 +61,11 @@ public:
     // Splits a line the way evaluate() reads it. Never throws CalcError.
     static std::vector<Token> tokenize(std::string_view line);
 
+    // True if the line is valid and ends with a command that more typing could not
+    // change. "200+" and "9 sqrt" are ready. "3 -" is not, as it could become "3 -5",
+    // and nor is "30 sin", as it could become "30 sinh". A space after them settles it.
+    static bool readyToRun(std::string_view line);
+
     // The commands whose names start with prefix, in alphabetical order.
     static std::vector<Suggestion> suggestions(std::string_view prefix);
 

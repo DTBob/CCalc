@@ -108,6 +108,14 @@ namespace
         return completion;
     }
 
+    // Runs a line without waiting for Enter once more typing could not change it.
+    // quit and exit do wait, because leaving loses the stack.
+    bool runsAtOnce(const std::string& line)
+    {
+        const std::string whole = normalize(line);
+        return whole == "help" || whole == "?" || Calculator::readyToRun(toLower(line));
+    }
+
     void printStack(const Calculator& calculator)
     {
         const auto& stack = calculator.stack();
@@ -128,13 +136,19 @@ namespace
     {
         std::cout <<
             "\n"
-            "Type numbers and commands, then press Enter. Spaces are only needed to\n"
-            "separate two numbers or two names:  100 200+   30sin   2 3 4*+\n"
+            "Type a number and press Enter to put it on the stack. A command runs as soon\n"
+            "as it is complete, so 100 Enter 200+ gives 300. Press Space or Enter after a\n"
+            "name that could be longer, such as sin (or sinh), and after a - that could\n"
+            "start a negative number.\n"
+            "\n"
+            "Spaces are only needed between two numbers, and between a name and a number\n"
+            "or name after it:  30sin   2 3 4*+   9 sqrt 2*\n"
             "x is level 1 (the last value entered) and y is level 2.\n"
             "\n"
             << Calculator::commandHelp() <<
             "Other\n"
-            "  Enter      on an empty line, copies level 1\n"
+            "  Enter      on an empty line, copies level 1. The first Enter after a\n"
+            "             command that ran by itself is ignored.\n"
             "  Tab        finish the name being typed; again for the next one listed\n"
             "  Up, Down   go back to earlier lines\n"
             "  help, ?    this list\n"
@@ -189,7 +203,7 @@ int main(int argc, char* argv[])
     Calculator calculator;
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 
-    LineEditor editor(highlight, complete);
+    LineEditor editor(highlight, complete, runsAtOnce);
     std::string input;
     while (editor.readLine(calculator.degrees() ? "DEG> " : "RAD> ", input))
     {

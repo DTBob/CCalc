@@ -36,7 +36,11 @@ public:
     using Highlighter = std::function<std::vector<Span>(const std::string& line)>;
     using Completer = std::function<Completion(const std::string& line, std::size_t cursor)>;
 
-    LineEditor(Highlighter highlighter, Completer completer);
+    // Says whether to accept the line at once, without waiting for Enter. Asked
+    // whenever a character is typed at the end of the line.
+    using Finisher = std::function<bool(const std::string& line)>;
+
+    LineEditor(Highlighter highlighter, Completer completer, Finisher finisher);
 
     // Returns false when there is no more input, or the user pressed Ctrl+C.
     // Input that is redirected from a file or pipe is read as plain lines.
@@ -60,6 +64,7 @@ private:
 
     Highlighter highlighter_;
     Completer completer_;
+    Finisher finisher_;
 
     std::string line_;
     std::size_t cursor_ = 0;
@@ -69,6 +74,8 @@ private:
     int selected_ = -1;       // index into completion_.options, or -1
     bool completing_ = false; // Tab has replaced the typed word with an option
     std::string typedWord_;   // what Tab replaced
+
+    bool acceptedEarly_ = false;  // the last line did not wait for Enter
 
     std::vector<std::string> history_;
     std::size_t historyIndex_ = 0;  // history_.size() is the line being typed

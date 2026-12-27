@@ -24,41 +24,24 @@ namespace
     constexpr int DimColour = 90;
     constexpr wchar_t CtrlC = 3;
 
-    // Sets up the console for editing and puts it back afterwards.
-    class ConsoleMode
+    // Makes Ctrl+C arrive as a key, so that readLine() can tidy the screen first.
+    class RawInput
     {
     public:
-        ConsoleMode()
+        RawInput()
         {
-            if (!GetConsoleMode(input_, &inputMode_) || !GetConsoleMode(output_, &outputMode_))
-                return;
-            // Fails on versions of Windows whose console has no ANSI codes.
-            if (!SetConsoleMode(output_, outputMode_ | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
-                return;
-            // Ctrl+C arrives as a key, so that readLine() can tidy the screen first.
-            SetConsoleMode(input_, inputMode_ & ~(ENABLE_PROCESSED_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT));
-            ready_ = true;
+            GetConsoleMode(input_, &mode_);
+            SetConsoleMode(input_, mode_ & ~(ENABLE_PROCESSED_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT));
         }
 
-        ~ConsoleMode()
-        {
-            if (!ready_)
-                return;
-            SetConsoleMode(input_, inputMode_);
-            SetConsoleMode(output_, outputMode_);
-        }
+        ~RawInput() { SetConsoleMode(input_, mode_); }
 
-        ConsoleMode(const ConsoleMode&) = delete;
-        ConsoleMode& operator=(const ConsoleMode&) = delete;
-
-        bool ready() const { return ready_; }
+        RawInput(const RawInput&) = delete;
+        RawInput& operator=(const RawInput&) = delete;
 
     private:
         HANDLE input_ = GetStdHandle(STD_INPUT_HANDLE);
-        HANDLE output_ = GetStdHandle(STD_OUTPUT_HANDLE);
-        DWORD inputMode_ = 0;
-        DWORD outputMode_ = 0;
-        bool ready_ = false;
+        DWORD mode_ = 0;
     };
 
     // Waits for the next key press. Returns false if the console has gone.
@@ -94,17 +77,29 @@ namespace
 LineEditor::LineEditor(Highlighter highlighter, Completer completer, Finisher finisher)
     : highlighter_(std::move(highlighter)), completer_(std::move(completer)), finisher_(std::move(finisher))
 {
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD inputMode = 0;
+    // The last step fails on versions of Windows whose console has no ANSI codes.
+    interactive_ = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &inputMode)
+        && GetConsoleMode(output, &outputMode_)
+        && SetConsoleMode(output, outputMode_ | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+LineEditor::~LineEditor()
+{
+    if (interactive_)
+        SetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), outputMode_);
 }
 
 bool LineEditor::readLine(const std::string& prompt, std::string& line)
 {
-    const ConsoleMode mode;
-    if (!mode.ready())
+    if (!interactive_)
     {
         std::cout << prompt << std::flush;
         return static_cast<bool>(std::getline(std::cin, line));
     }
 
+    const RawInput rawInput;
     line_.clear();
     cursor_ = 0;
     firstShown_ = 0;

@@ -74,12 +74,18 @@ namespace
     }
 }
 
+std::string formatNumber(double value)
+{
+    return std::format("{:.15g}", value);
+}
+
 // One entry in the command table. To add a function, add a line to commands().
 struct Calculator::Command
 {
     using Unary = double (*)(double x);
     using Binary = double (*)(double y, double x);  // x is level 1, y is level 2
-    struct Action
+    using Trigonometric = double (*)(const Calculator&, double x);  // depends on deg or rad
+    struct Action  // rearranges the stack or changes a setting
     {
         std::size_t arity;
         void (*run)(Calculator&);
@@ -89,13 +95,13 @@ struct Calculator::Command
     std::string_view name;
     std::string_view alias;
     std::string_view help;
-    std::variant<double, Unary, Binary, Action> operation;  // a double is a constant
+    std::variant<double, Unary, Binary, Trigonometric, Action> operation;  // a double is a constant
 
     std::size_t arity() const
     {
         if (const auto* action = std::get_if<Action>(&operation))
             return action->arity;
-        return std::holds_alternative<Unary>(operation) ? 1 : std::holds_alternative<Binary>(operation) ? 2 : 0;
+        return std::holds_alternative<double>(operation) ? 0 : std::holds_alternative<Binary>(operation) ? 2 : 1;
     }
 };
 
@@ -126,12 +132,12 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Powers and logs", "log", "log10", "log base 10", [](double x) { return std::log10(x); } },
         { "Powers and logs", "log2", "", "log base 2", [](double x) { return std::log2(x); } },
 
-        { "Trigonometry", "sin", "", "sine", Action{ 1, [](Calculator& c) { c.push(c.sine(c.pop())); } } },
-        { "Trigonometry", "asin", "", "inverse sine", Action{ 1, [](Calculator& c) { c.push(c.fromRadians(std::asin(c.pop()))); } } },
-        { "Trigonometry", "cos", "", "cosine", Action{ 1, [](Calculator& c) { c.push(c.cosine(c.pop())); } } },
-        { "Trigonometry", "acos", "", "inverse cosine", Action{ 1, [](Calculator& c) { c.push(c.fromRadians(std::acos(c.pop()))); } } },
-        { "Trigonometry", "tan", "", "tangent", Action{ 1, [](Calculator& c) { c.push(c.tangent(c.pop())); } } },
-        { "Trigonometry", "atan", "", "inverse tangent", Action{ 1, [](Calculator& c) { c.push(c.fromRadians(std::atan(c.pop()))); } } },
+        { "Trigonometry", "sin", "", "sine", [](const Calculator& c, double x) { return c.sine(x); } },
+        { "Trigonometry", "asin", "", "inverse sine", [](const Calculator& c, double x) { return c.fromRadians(std::asin(x)); } },
+        { "Trigonometry", "cos", "", "cosine", [](const Calculator& c, double x) { return c.cosine(x); } },
+        { "Trigonometry", "acos", "", "inverse cosine", [](const Calculator& c, double x) { return c.fromRadians(std::acos(x)); } },
+        { "Trigonometry", "tan", "", "tangent", [](const Calculator& c, double x) { return c.tangent(x); } },
+        { "Trigonometry", "atan", "", "inverse tangent", [](const Calculator& c, double x) { return c.fromRadians(std::atan(x)); } },
         { "Trigonometry", "sinh", "", "hyperbolic sine", [](double x) { return std::sinh(x); } },
         { "Trigonometry", "asinh", "", "inverse of sinh", [](double x) { return std::asinh(x); } },
         { "Trigonometry", "cosh", "", "hyperbolic cosine", [](double x) { return std::cosh(x); } },
@@ -153,7 +159,7 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Constants", "pi", "", "3.14159...", std::numbers::pi },
         { "Constants", "e", "", "2.71828...", std::numbers::e },
 
-        { "Stack", "dup", "", "copy level 1", Action{ 1, [](Calculator& c) { c.push(c.stack_.back()); } } },
+        { "Stack", "dup", "", "copy level 1", Action{ 1, [](Calculator& c) { c.stack_.push_back(c.stack_.back()); } } },
         { "Stack", "drop", "", "remove level 1", Action{ 1, [](Calculator& c) { c.pop(); } } },
         { "Stack", "swap", "", "exchange levels 1 and 2", Action{ 2, [](Calculator& c) { std::iter_swap(c.stack_.end() - 1, c.stack_.end() - 2); } } },
         { "Stack", "roll", "", "move level 1 to the far end", Action{ 1, [](Calculator& c) { std::rotate(c.stack_.begin(), c.stack_.end() - 1, c.stack_.end()); } } },
@@ -300,7 +306,7 @@ void Calculator::evaluate(std::string_view line)
             throw CalcError(token.error);
     }
 
-    const std::vector<double> before = stack_;
+    const std::vector<Entry> before = stack_;
     const auto rememberForUndo = [&]
     {
         if (stack_ != before)
@@ -327,25 +333,36 @@ void Calculator::evaluate(std::string_view line)
 
 void Calculator::run(const Command& command)
 {
-    if (const std::size_t needed = command.arity(); stack_.size() < needed)
+    const std::size_t needed = command.arity();
+    if (stack_.size() < needed)
         throw CalcError(std::format("{}: needs {} value{} on the stack", command.name, needed, needed == 1 ? "" : "s"));
 
-    const std::vector<double> before = stack_;
+    // The operands and the command, in the order they would be typed.
+    std::string origin;
+    for (std::size_t i = stack_.size() - needed; i < stack_.size(); ++i)
+        origin += formatNumber(stack_[i].value) + ' ';
+    origin += command.name;
+
+    const std::vector<Entry> before = stack_;
     try
     {
         if (const auto* constant = std::get_if<double>(&command.operation))
         {
-            push(*constant);
+            push(*constant, origin);
         }
         else if (const auto* unary = std::get_if<Command::Unary>(&command.operation))
         {
-            push((*unary)(pop()));
+            push((*unary)(pop()), origin);
         }
         else if (const auto* binary = std::get_if<Command::Binary>(&command.operation))
         {
             const double x = pop();
             const double y = pop();
-            push((*binary)(y, x));
+            push((*binary)(y, x), origin);
+        }
+        else if (const auto* trigonometric = std::get_if<Command::Trigonometric>(&command.operation))
+        {
+            push((*trigonometric)(*this, pop()), origin);
         }
         else
         {
@@ -360,18 +377,20 @@ void Calculator::run(const Command& command)
 }
 
 // Only finite values ever reach the stack.
-void Calculator::push(double value)
+void Calculator::push(double value, std::string origin)
 {
     if (std::isnan(value))
         throw CalcError("not defined for this value");
     if (std::isinf(value))
         throw CalcError("result is infinite or too large");
-    stack_.push_back(value == 0.0 ? 0.0 : value);  // turns -0 into 0
+    if (value == 0.0)
+        value = 0.0;  // turns -0 into 0
+    stack_.push_back({ value, std::move(origin) });
 }
 
 double Calculator::pop()
 {
-    const double value = stack_.back();
+    const double value = stack_.back().value;
     stack_.pop_back();
     return value;
 }

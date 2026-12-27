@@ -41,9 +41,16 @@ public:
     using Finisher = std::function<bool(const std::string& line)>;
 
     LineEditor(Highlighter highlighter, Completer completer, Finisher finisher);
+    ~LineEditor();
+    LineEditor(const LineEditor&) = delete;
+    LineEditor& operator=(const LineEditor&) = delete;
+
+    // True if input and output are both a console. ANSI colour codes then work for
+    // as long as this object exists.
+    bool interactive() const { return interactive_; }
 
     // Returns false when there is no more input, or the user pressed Ctrl+C.
-    // Input that is redirected from a file or pipe is read as plain lines.
+    // Unless interactive, this simply reads the next line of input.
     bool readLine(const std::string& prompt, std::string& line);
 
 private:
@@ -65,6 +72,9 @@ private:
     Highlighter highlighter_;
     Completer completer_;
     Finisher finisher_;
+
+    bool interactive_ = false;
+    unsigned long outputMode_ = 0;  // the console's own setting, to put back
 
     std::string line_;
     std::size_t cursor_ = 0;

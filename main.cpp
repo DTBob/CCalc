@@ -116,7 +116,8 @@ namespace
         return whole == "help" || whole == "?" || Calculator::readyToRun(toLower(line));
     }
 
-    void printStack(const Calculator& calculator)
+    // Shows each value with the operation that gave it, if any.
+    void printStack(const Calculator& calculator, bool useColour)
     {
         const auto& stack = calculator.stack();
         if (stack.empty())
@@ -129,7 +130,13 @@ namespace
         if (shown < stack.size())
             std::cout << std::format("  ... {} more\n", stack.size() - shown);
         for (std::size_t level = shown; level > 0; --level)
-            std::cout << std::format("{:>4}: {:>22.15g}\n", level, stack[stack.size() - level]);
+        {
+            const Calculator::Entry& entry = stack[stack.size() - level];
+            std::cout << std::format("{:>4}: {:>22}", level, formatNumber(entry.value));
+            if (!entry.origin.empty())
+                std::cout << "   " << (useColour ? "\x1b[90m" : "") << entry.origin << (useColour ? "\x1b[0m" : "");
+            std::cout << '\n';
+        }
     }
 
     void printHelp()
@@ -143,7 +150,8 @@ namespace
             "\n"
             "Spaces are only needed between two numbers, and between a name and a number\n"
             "or name after it:  30sin   2 3 4*+   9 sqrt 2*\n"
-            "x is level 1 (the last value entered) and y is level 2.\n"
+            "x is level 1 (the last value entered) and y is level 2. Beside each value on\n"
+            "the stack is the operation that gave it.\n"
             "\n"
             << Calculator::commandHelp() <<
             "Other\n"
@@ -189,8 +197,8 @@ namespace
             return 1;
         }
 
-        for (const double value : calculator.stack())
-            std::cout << std::format("{:.15g}\n", value);
+        for (const Calculator::Entry& entry : calculator.stack())
+            std::cout << formatNumber(entry.value) << '\n';
         return 0;
     }
 }
@@ -230,6 +238,6 @@ int main(int argc, char* argv[])
         {
             std::cout << "  Error: " << error.what() << '\n';
         }
-        printStack(calculator);
+        printStack(calculator, editor.interactive());
     }
 }

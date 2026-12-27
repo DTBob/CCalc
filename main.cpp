@@ -52,12 +52,53 @@ namespace
             "  Enter      on an empty line, copies level 1\n"
             "  help, ?    this list\n"
             "  quit, exit leave the calculator\n"
+            "\n"
+            "From a command prompt, ccalc 100 200 + prints 300 and exits. Put the\n"
+            "expression in quotes if it uses characters special to your shell, such\n"
+            "as ^ in cmd or * in bash:  ccalc \"2 10^\"\n"
             "\n";
+    }
+
+    // Evaluates the command-line arguments as one line and prints the values left
+    // on the stack, one per line with level 1 last. Returns the exit code.
+    int runArguments(int argc, char* argv[])
+    {
+        std::string arguments;
+        for (int i = 1; i < argc; ++i)
+        {
+            arguments += argv[i];
+            arguments += ' ';
+        }
+
+        const std::string line = normalize(arguments);
+        if (line == "help" || line == "?" || line == "--help" || line == "-h" || line == "/?")
+        {
+            printHelp();
+            return 0;
+        }
+
+        Calculator calculator;
+        try
+        {
+            calculator.evaluate(line);
+        }
+        catch (const CalcError& error)
+        {
+            std::cerr << "Error: " << error.what() << '\n';
+            return 1;
+        }
+
+        for (const double value : calculator.stack())
+            std::cout << std::format("{:.15g}\n", value);
+        return 0;
     }
 }
 
-int main()
+int main(int argc, char* argv[])
 {
+    if (argc > 1)
+        return runArguments(argc, argv);
+
     Calculator calculator;
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 

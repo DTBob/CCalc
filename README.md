@@ -17,6 +17,12 @@ DEG> 3/
 - The stack shows which operation gave each value
 - Expressions can also be given on the command line, for quick sums and scripts
 
+## Download
+
+Get `CCalc.exe` from the [latest release](https://github.com/DTBob/CCalc/releases/latest) and run it. There is nothing to install. It needs 64-bit Windows 10 or later.
+
+The program is not signed, so Windows may show a warning the first time you run it. To build it yourself instead, see [Building](#building).
+
 ## How RPN works
 
 You enter the numbers first and the operation after them. Numbers wait on a stack, and each command takes what it needs from the top and puts its result back. There are no brackets and no rules about which operation goes first.

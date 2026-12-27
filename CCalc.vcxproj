@@ -154,6 +154,12 @@
     <ClInclude Include="Calculator.h" />
     <ClInclude Include="LineEditor.h" />
   </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="CCalc.rc" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="CCalc.ico" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

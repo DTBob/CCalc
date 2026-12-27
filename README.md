@@ -240,6 +240,7 @@ Release builds include the Visual C++ runtime, so `CCalc.exe` can be copied to a
 | `Calculator.h`, `Calculator.cpp` | the calculator: the stack, the command table and the rules for reading a line |
 | `LineEditor.h`, `LineEditor.cpp` | console input: keys, colours, completion and history |
 | `main.cpp` | connects the two, prints the stack and help, and handles command-line arguments |
+| `CCalc.rc`, `CCalc.ico` | the program's icon |
 
 To add a function, add a line to the table in `Calculator::commands()`. Help, colouring and completion pick it up from there:
 

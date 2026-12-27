@@ -21,7 +21,7 @@ DEG> 3/
 
 Get `CCalc.exe` from the [latest release](https://github.com/DTBob/CCalc/releases/latest) and run it. There is nothing to install. It needs 64-bit Windows 10 or later.
 
-The program is not signed, so Windows may show a warning the first time you run it. To build it yourself instead, see [Building](#building).
+Windows may show a warning the first time you run it. To build it yourself instead, see [Building](#building).
 
 ## How RPN works
 
@@ -232,6 +232,8 @@ msbuild CCalc.slnx /p:Configuration=Release /p:Platform=x64
 The program is then `x64\Release\CCalc.exe`. For a 32-bit build use `/p:Platform=x86`, which puts it in `Release\CCalc.exe`.
 
 Release builds include the Visual C++ runtime, so `CCalc.exe` can be copied to another PC and run there by itself.
+
+The x64 Release build also signs the program when the author's signing script is on the PC. Anywhere else it skips that step, and the program works the same without a signature.
 
 ## The source
 

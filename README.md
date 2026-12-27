@@ -225,6 +225,8 @@ msbuild CCalc.slnx /p:Configuration=Release /p:Platform=x64
 
 The program is then `x64\Release\CCalc.exe`. For a 32-bit build use `/p:Platform=x86`, which puts it in `Release\CCalc.exe`.
 
+Release builds include the Visual C++ runtime, so `CCalc.exe` can be copied to another PC and run there by itself.
+
 ## The source
 
 | File | Contents |

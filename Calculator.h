@@ -4,7 +4,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 // Anything the user can get wrong: bad input, too few values, undefined results.
@@ -18,6 +17,35 @@ public:
 class Calculator
 {
 public:
+    struct Command;  // an entry in the command table, private to Calculator.cpp
+
+    // One number or command in a line of input.
+    struct Token
+    {
+        enum class Kind
+        {
+            Number,
+            Operator,    // a command written as a symbol, such as +
+            Function,    // a command written as a name, such as sin
+            Constant,
+            Unfinished,  // not valid yet, but more typing could make it so
+            Invalid
+        };
+
+        Kind kind = Kind::Invalid;
+        std::size_t begin = 0;
+        std::size_t length = 0;
+        double value = 0.0;                // for a Number
+        const Command* command = nullptr;  // for an Operator, Function or Constant
+        std::string error;                 // for Unfinished and Invalid
+    };
+
+    struct Suggestion
+    {
+        std::string_view name;
+        std::string_view help;
+    };
+
     // Runs one line of input such as "200+" or "30 sin 2 *". Names are lower case.
     //
     // Throws CalcError on failure. If the line cannot be understood, none of it
@@ -30,16 +58,18 @@ public:
 
     bool degrees() const { return degrees_; }
 
+    // Splits a line the way evaluate() reads it. Never throws CalcError.
+    static std::vector<Token> tokenize(std::string_view line);
+
+    // The commands whose names start with prefix, in alphabetical order.
+    static std::vector<Suggestion> suggestions(std::string_view prefix);
+
     // The list of commands, grouped and laid out in two columns.
     static std::string commandHelp();
 
 private:
-    struct Command;
-    using Step = std::variant<double, const Command*>;
-
     static std::span<const Command> commands();
     static const Command* find(std::string_view name);
-    static std::vector<Step> parse(std::string_view line);
 
     void run(const Command& command);
     void push(double value);

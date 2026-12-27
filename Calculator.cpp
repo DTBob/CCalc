@@ -8,6 +8,7 @@
 #include <numbers>
 #include <system_error>
 #include <utility>
+#include <variant>
 
 namespace
 {
@@ -172,9 +173,11 @@ const Calculator::Command* Calculator::find(std::string_view name)
     return nullptr;
 }
 
-std::vector<Calculator::Step> Calculator::parse(std::string_view line)
+std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
 {
-    std::vector<Step> steps;
+    using Kind = Token::Kind;
+
+    std::vector<Token> tokens;
     std::size_t pos = 0;
 
     const auto at = [&](std::size_t i) { return i < line.size() ? line[i] : '\0'; };
@@ -188,44 +191,88 @@ std::vector<Calculator::Step> Calculator::parse(std::string_view line)
             continue;
         }
 
+        Token token;
+        token.begin = pos;
+
         // A minus sign belongs to the number after it only at the start of a word:
         // "-5" and "3 -5" are negative numbers, but "3-" and "3-5" subtract.
         const bool startsWord = pos == 0 || isSpace(line[pos - 1]);
         if (startsNumber(pos) || (startsWord && line[pos] == '-' && startsNumber(pos + 1)))
         {
-            double value = 0.0;
             const char* const begin = line.data() + pos;
-            const auto [end, error] = std::from_chars(begin, line.data() + line.size(), value);
-            const std::string_view text(begin, end - begin);
+            const auto [end, error] = std::from_chars(begin, line.data() + line.size(), token.value);
+            token.length = end - begin;
+
             if (error == std::errc::result_out_of_range)
-                throw CalcError(std::format("number out of range: {}", text));
-
-            pos += text.size();
-            if (error != std::errc() || startsNumber(pos))  // "." or "1.2.3"
-                throw CalcError("badly formed number");
-            steps.emplace_back(value);
-            continue;
+            {
+                token.error = std::format("number out of range: {}", line.substr(pos, token.length));
+            }
+            else if (error != std::errc() || startsNumber(pos + token.length))  // "." or "1.2.3"
+            {
+                token.length = std::max<std::size_t>(token.length, 1);
+                while (startsNumber(pos + token.length))
+                    ++token.length;
+                token.error = "badly formed number";
+                const std::string_view text = line.substr(pos);
+                if (text == "." || text == "-.")
+                    token.kind = Kind::Unfinished;
+            }
+            else
+            {
+                token.kind = Kind::Number;
+            }
         }
-
-        std::size_t length = 1;
-        if (isLetter(line[pos]))
+        else
         {
-            while (isLetter(at(pos + length)) || isDigit(at(pos + length)))
-                ++length;
+            const bool isName = isLetter(line[pos]);
+            token.length = 1;
+            while (isName && (isLetter(at(pos + token.length)) || isDigit(at(pos + token.length))))
+                ++token.length;
+
+            const std::string_view name = line.substr(pos, token.length);
+            token.command = find(name);
+            if (token.command)
+            {
+                const bool isConstant = std::holds_alternative<double>(token.command->operation);
+                token.kind = isConstant ? Kind::Constant : isName ? Kind::Function : Kind::Operator;
+            }
+            else
+            {
+                token.error = std::format("unknown command '{}' (type help for a list)", name);
+                if (pos + token.length == line.size() && !suggestions(name).empty())
+                    token.kind = Kind::Unfinished;
+            }
         }
-        const std::string_view name = line.substr(pos, length);
-        const Command* const command = find(name);
-        if (!command)
-            throw CalcError(std::format("unknown command '{}' (type help for a list)", name));
-        steps.emplace_back(command);
-        pos += length;
+
+        pos += token.length;
+        tokens.push_back(std::move(token));
     }
-    return steps;
+    return tokens;
+}
+
+std::vector<Calculator::Suggestion> Calculator::suggestions(std::string_view prefix)
+{
+    std::vector<Suggestion> result;
+    for (const Command& command : commands())
+    {
+        if (command.name.starts_with(prefix))
+            result.push_back({ command.name, command.help });
+        else if (command.alias.starts_with(prefix))
+            result.push_back({ command.alias, command.help });
+    }
+    std::ranges::sort(result, {}, &Suggestion::name);
+    return result;
 }
 
 void Calculator::evaluate(std::string_view line)
 {
-    const std::vector<Step> steps = parse(line);
+    const std::vector<Token> tokens = tokenize(line);
+    for (const Token& token : tokens)
+    {
+        if (!token.error.empty())
+            throw CalcError(token.error);
+    }
+
     const std::vector<double> before = stack_;
     const auto rememberForUndo = [&]
     {
@@ -235,12 +282,12 @@ void Calculator::evaluate(std::string_view line)
 
     try
     {
-        for (const Step& step : steps)
+        for (const Token& token : tokens)
         {
-            if (const double* number = std::get_if<double>(&step))
-                push(*number);
+            if (token.command)
+                run(*token.command);
             else
-                run(*std::get<const Command*>(step));
+                push(token.value);
         }
     }
     catch (const CalcError&)

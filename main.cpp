@@ -1,13 +1,30 @@
 #include "Calculator.h"
+#include "LineEditor.h"
 
 #include <algorithm>
+#include <cctype>
 #include <format>
 #include <iostream>
 #include <string>
+#include <vector>
 
 namespace
 {
     constexpr std::size_t MaxLevelsShown = 10;
+
+    // Handled here instead of by the calculator, and only when alone on a line.
+    constexpr Calculator::Suggestion ConsoleCommands[] = {
+        { "help", "list the commands" },
+        { "quit", "leave the calculator" },
+        { "exit", "leave the calculator" },
+    };
+
+    std::string toLower(std::string text)
+    {
+        std::ranges::transform(text, text.begin(),
+            [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
+        return text;
+    }
 
     // Trims the line and makes it lower case.
     std::string normalize(const std::string& line)
@@ -16,11 +33,79 @@ namespace
         const std::size_t first = line.find_first_not_of(Blanks);
         if (first == std::string::npos)
             return {};
+        return toLower(line.substr(first, line.find_last_not_of(Blanks) - first + 1));
+    }
 
-        std::string result = line.substr(first, line.find_last_not_of(Blanks) - first + 1);
-        std::ranges::transform(result, result.begin(),
-            [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
-        return result;
+    // ANSI colour codes; 0 is the console's normal colour.
+    int colourOf(Calculator::Token::Kind kind)
+    {
+        using Kind = Calculator::Token::Kind;
+        switch (kind)
+        {
+        case Kind::Number:   return 96;  // cyan
+        case Kind::Operator: return 95;  // magenta
+        case Kind::Function: return 93;  // yellow
+        case Kind::Constant: return 92;  // green
+        case Kind::Invalid:  return 91;  // red
+        default:             return 0;
+        }
+    }
+
+    std::vector<LineEditor::Span> highlight(const std::string& line)
+    {
+        using Kind = Calculator::Token::Kind;
+
+        const std::string whole = normalize(line);
+        bool startsConsoleCommand = false;
+        for (const auto& command : ConsoleCommands)
+        {
+            if (whole == command.name)
+                return { { 0, line.size(), colourOf(Kind::Function) } };
+            startsConsoleCommand |= command.name.starts_with(whole);
+        }
+        if (whole == "?")
+            return { { 0, line.size(), colourOf(Kind::Function) } };
+
+        std::vector<LineEditor::Span> spans;
+        for (const auto& token : Calculator::tokenize(toLower(line)))
+        {
+            const bool unfinished = token.kind == Kind::Invalid && startsConsoleCommand;
+            spans.push_back({ token.begin, token.length, colourOf(unfinished ? Kind::Unfinished : token.kind) });
+        }
+        return spans;
+    }
+
+    // Offers the commands that start with the name just before the cursor.
+    LineEditor::Completion complete(const std::string& line, std::size_t cursor)
+    {
+        const std::string typed = toLower(line.substr(0, cursor));
+        const auto tokens = Calculator::tokenize(typed);
+        if (tokens.empty() || tokens.back().begin + tokens.back().length != cursor)
+            return {};
+        if (cursor < line.size() && std::isalnum(static_cast<unsigned char>(line[cursor])))
+            return {};  // in the middle of a name
+
+        LineEditor::Completion completion;
+        completion.begin = tokens.back().begin;
+        const std::string word = typed.substr(completion.begin);
+        if (!std::isalpha(static_cast<unsigned char>(word.front())))
+            return {};
+
+        const auto offer = [&](const Calculator::Suggestion& suggestion)
+        {
+            completion.options.push_back({ std::string(suggestion.name), std::string(suggestion.help) });
+        };
+        std::ranges::for_each(Calculator::suggestions(word), offer);
+        for (const auto& command : ConsoleCommands)
+        {
+            if (normalize(line) == word && command.name.starts_with(word))
+                offer(command);
+        }
+        std::ranges::sort(completion.options, {}, &LineEditor::Option::text);
+
+        if (completion.options.size() == 1 && completion.options.front().text == word)
+            return {};  // nothing left to add
+        return completion;
     }
 
     void printStack(const Calculator& calculator)
@@ -50,6 +135,8 @@ namespace
             << Calculator::commandHelp() <<
             "Other\n"
             "  Enter      on an empty line, copies level 1\n"
+            "  Tab        finish the name being typed; again for the next one listed\n"
+            "  Up, Down   go back to earlier lines\n"
             "  help, ?    this list\n"
             "  quit, exit leave the calculator\n"
             "\n"
@@ -102,8 +189,9 @@ int main(int argc, char* argv[])
     Calculator calculator;
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 
+    LineEditor editor(highlight, complete);
     std::string input;
-    while (std::cout << (calculator.degrees() ? "DEG> " : "RAD> ") << std::flush && std::getline(std::cin, input))
+    while (editor.readLine(calculator.degrees() ? "DEG> " : "RAD> ", input))
     {
         std::string line = normalize(input);
         if (line == "quit" || line == "exit")

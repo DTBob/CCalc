@@ -6,6 +6,7 @@
 #include <format>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -15,6 +16,7 @@ namespace
     // Handled here instead of by the calculator, and only when alone on a line.
     constexpr Calculator::Suggestion ConsoleCommands[] = {
         { "help", "list the commands" },
+        { "mem", "show what is stored" },
         { "quit", "leave the calculator" },
         { "exit", "leave the calculator" },
     };
@@ -109,11 +111,11 @@ namespace
     }
 
     // Runs a line without waiting for Enter once more typing could not change it.
-    // quit and exit do wait, because leaving loses the stack.
+    // quit and exit do wait, because leaving loses everything.
     bool runsAtOnce(const std::string& line)
     {
         const std::string whole = normalize(line);
-        return whole == "help" || whole == "?" || Calculator::readyToRun(toLower(line));
+        return whole == "help" || whole == "?" || whole == "mem" || Calculator::readyToRun(toLower(line));
     }
 
     // Shows each value with the operation that gave it, if any.
@@ -132,10 +134,20 @@ namespace
         for (std::size_t level = shown; level > 0; --level)
         {
             const Calculator::Entry& entry = stack[stack.size() - level];
-            std::cout << std::format("{:>4}: {:>22}", level, formatNumber(entry.value));
+            std::cout << std::format("{:>4}: {:>22}", level, calculator.format(entry.value));
             if (!entry.origin.empty())
                 std::cout << "   " << (useColour ? "\x1b[90m" : "") << entry.origin << (useColour ? "\x1b[0m" : "");
             std::cout << '\n';
+        }
+    }
+
+    std::string_view promptFor(Calculator::AngleMode mode)
+    {
+        switch (mode)
+        {
+        case Calculator::AngleMode::Radians:  return "RAD> ";
+        case Calculator::AngleMode::Gradians: return "GRAD> ";
+        default:                              return "DEG> ";
         }
     }
 
@@ -153,12 +165,18 @@ namespace
             "x is level 1 (the last value entered) and y is level 2. Beside each value on\n"
             "the stack is the operation that gave it.\n"
             "\n"
+            "Some commands need one more character: n is a digit, and r and p are a digit\n"
+            "or a letter.  fix 2   5 sto a   rcl a\n"
+            "A program is a line of steps with a name. This one is x squared minus 2, and\n"
+            "solve finds where it is 0:  lbl a sq 2 - rtn   1 2 solve a\n"
+            "\n"
             << Calculator::commandHelp() <<
             "Other\n"
             "  Enter      on an empty line, copies level 1. The first Enter after a\n"
             "             command that ran by itself is ignored.\n"
             "  Tab        finish the name being typed; again for the next one listed\n"
             "  Up, Down   go back to earlier lines\n"
+            "  mem        show the registers, statistics and programs\n"
             "  help, ?    this list\n"
             "  quit, exit leave the calculator\n"
             "\n"
@@ -198,7 +216,7 @@ namespace
         }
 
         for (const Calculator::Entry& entry : calculator.stack())
-            std::cout << formatNumber(entry.value) << '\n';
+            std::cout << calculator.format(entry.value) << '\n';
         return 0;
     }
 }
@@ -213,7 +231,7 @@ int main(int argc, char* argv[])
 
     LineEditor editor(highlight, complete, runsAtOnce);
     std::string input;
-    while (editor.readLine(calculator.degrees() ? "DEG> " : "RAD> ", input))
+    while (editor.readLine(std::string(promptFor(calculator.angleMode())), input))
     {
         std::string line = normalize(input);
         if (line == "quit" || line == "exit")
@@ -223,6 +241,12 @@ int main(int argc, char* argv[])
             printHelp();
             continue;
         }
+        if (line == "mem")
+        {
+            const std::string stored = calculator.memoryList();
+            std::cout << (stored.empty() ? "  (nothing stored)\n" : stored);
+            continue;
+        }
         if (line.empty())
         {
             if (calculator.stack().empty())
@@ -230,6 +254,7 @@ int main(int argc, char* argv[])
             line = "dup";
         }
 
+        const std::size_t dataBefore = calculator.dataCount();
         try
         {
             calculator.evaluate(line);
@@ -238,6 +263,8 @@ int main(int argc, char* argv[])
         {
             std::cout << "  Error: " << error.what() << '\n';
         }
+        if (const std::size_t count = calculator.dataCount(); count != dataBefore)
+            std::cout << std::format("  {} data point{}\n", count, count == 1 ? "" : "s");
         printStack(calculator, editor.interactive());
     }
 }

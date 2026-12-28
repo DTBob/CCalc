@@ -1,10 +1,12 @@
 #include "Calculator.h"
 #include "LineEditor.h"
+#include "MemoryFile.h"
 
 #include <algorithm>
 #include <cctype>
 #include <format>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -111,7 +113,7 @@ namespace
     }
 
     // Runs a line without waiting for Enter once more typing could not change it.
-    // quit and exit do wait, because leaving loses everything.
+    // quit and exit do wait, because leaving loses the stack.
     bool runsAtOnce(const std::string& line)
     {
         const std::string whole = normalize(line);
@@ -169,6 +171,7 @@ namespace
             "or a letter.  fix 2   5 sto a   rcl a\n"
             "A program is a line of steps with a name. This one is x squared minus 2, and\n"
             "solve finds where it is 0:  lbl a sq 2 - rtn   1 2 solve a\n"
+            "Registers and programs are still there the next time you start CCalc.\n"
             "\n"
             << Calculator::commandHelp() <<
             "Other\n"
@@ -185,6 +188,57 @@ namespace
             "as ^ in cmd or * in bash:  ccalc \"2 10^\"\n"
             "\n";
     }
+
+    // Puts back the registers and programs of earlier sessions.
+    void restoreMemory(Calculator& calculator, const MemoryFile& memory)
+    {
+        try
+        {
+            for (const auto& [name, text] : memory.read())
+            {
+                if (!calculator.restore(name, text))
+                    std::cerr << std::format("Warning: this saved item makes no sense and was left out: {} = {}\n", name, text);
+            }
+        }
+        catch (const std::runtime_error& error)
+        {
+            std::cerr << "Warning: " << error.what() << '\n';
+        }
+    }
+
+    // Saves the registers and programs whenever they change, so that nothing is lost
+    // if the window is closed.
+    class MemorySaver
+    {
+    public:
+        MemorySaver(const Calculator& calculator, const MemoryFile& memory)
+            : calculator_(calculator), memory_(memory), saved_(calculator.stored()) {}
+
+        void saveChanges()
+        {
+            const MemoryFile::Values current = calculator_.stored();
+            if (current == saved_)
+                return;
+            try
+            {
+                memory_.write(saved_, current);
+                saved_ = current;
+                failed_ = false;
+            }
+            catch (const std::runtime_error& error)
+            {
+                if (!failed_)  // say so once, but keep trying
+                    std::cerr << "  Warning: " << error.what() << '\n';
+                failed_ = true;
+            }
+        }
+
+    private:
+        const Calculator& calculator_;
+        const MemoryFile& memory_;
+        MemoryFile::Values saved_;
+        bool failed_ = false;
+    };
 
     // Evaluates the command-line arguments as one line and prints the values left
     // on the stack, one per line with level 1 last. Returns the exit code.
@@ -205,6 +259,7 @@ namespace
         }
 
         Calculator calculator;
+        restoreMemory(calculator, MemoryFile());
         try
         {
             calculator.evaluate(line);
@@ -230,6 +285,12 @@ int main(int argc, char* argv[])
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 
     LineEditor editor(highlight, complete, runsAtOnce);
+    const MemoryFile memory;
+    restoreMemory(calculator, memory);
+    MemorySaver saver(calculator, memory);
+    if (editor.interactive() && !calculator.stored().empty())
+        std::cout << "Your registers and programs from last time are here. Type mem to see them.\n";
+
     std::string input;
     while (editor.readLine(std::string(promptFor(calculator.angleMode())), input))
     {
@@ -266,5 +327,7 @@ int main(int argc, char* argv[])
         if (const std::size_t count = calculator.dataCount(); count != dataBefore)
             std::cout << std::format("  {} data point{}\n", count, count == 1 ? "" : "s");
         printStack(calculator, editor.interactive());
+        if (editor.interactive())
+            saver.saveChanges();
     }
 }

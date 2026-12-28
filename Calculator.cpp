@@ -32,6 +32,9 @@ namespace
     bool isLetter(char c) { return c >= 'a' && c <= 'z'; }
     bool isSpace(char c) { return c == ' ' || c == '\t'; }
 
+    // The name of a register, from its place in the array of them.
+    char registerName(std::size_t index) { return static_cast<char>(index < 10 ? '0' + index : 'a' + (index - 10)); }
+
     // To 15 significant digits, which is as many as a double can be relied on for.
     std::string formatNumber(double value)
     {
@@ -1111,8 +1114,7 @@ std::string Calculator::memoryList() const
             continue;
         if (text.empty())
             text += "Registers\n";
-        const char name = static_cast<char>(i < 10 ? '0' + i : 'a' + (i - 10));
-        text += std::format("{:>4}: {:>22}\n", name, format(state_.registers[i]));
+        text += std::format("{:>4}: {:>22}\n", registerName(i), format(state_.registers[i]));
     }
 
     if (!state_.data.empty())
@@ -1148,6 +1150,48 @@ std::string Calculator::memoryList() const
     for (const auto& [name, stored] : programs_)
         text += std::format("  lbl {} {} rtn\n", name, stored.text);
     return text;
+}
+
+std::map<std::string, std::string> Calculator::stored() const
+{
+    std::map<std::string, std::string> items;
+    for (std::size_t i = 0; i < state_.registers.size(); ++i)
+    {
+        if (state_.registers[i] != 0.0)
+            items[std::format("register {}", registerName(i))] = std::format("{}", state_.registers[i]);  // every digit
+    }
+    for (const auto& [name, stored] : programs_)
+        items[std::format("program {}", name)] = stored.text;
+    return items;
+}
+
+bool Calculator::restore(std::string_view name, std::string_view text)
+{
+    const char letter = name.empty() ? '\0' : name.back();
+    if (!isDigit(letter) && !isLetter(letter))
+        return false;
+
+    if (name == std::format("register {}", letter))
+    {
+        const std::vector<Token> tokens = tokenize(text);
+        if (tokens.size() != 1 || tokens.front().kind != Token::Kind::Number)
+            return false;
+        storage(letter) = tokens.front().value;
+        undo_.registers = state_.registers;  // so that undo does not take it away
+        return true;
+    }
+
+    if (name == std::format("program {}", letter))
+    {
+        const std::vector<Token> tokens = tokenize(std::format("lbl {} {} rtn", letter, text));
+        const auto isEnd = [](const Token& token) { return token.command && token.command->is<Command::ProgramEnd>(); };
+        if (tokens.size() < 3 || !std::ranges::all_of(tokens, &std::string::empty, &Token::error)
+            || std::ranges::find_if(tokens, isEnd) != tokens.end() - 1)
+            return false;
+        programs_[letter] = { { tokens.begin() + 1, tokens.end() - 1 }, std::string(text) };
+        return true;
+    }
+    return false;
 }
 
 std::string Calculator::commandHelp()

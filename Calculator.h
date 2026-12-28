@@ -81,6 +81,13 @@ public:
     // What is in the registers, the statistics and the programs, laid out for display.
     std::string memoryList() const;
 
+    // The registers that are not 0 and the programs, to keep for another session.
+    // Each has a name, such as "register a" or "program b".
+    std::map<std::string, std::string> stored() const;
+
+    // Puts back one item that stored() gave. Returns false if it makes no sense.
+    bool restore(std::string_view name, std::string_view text);
+
     // Splits a line the way evaluate() reads it. Never throws CalcError.
     static std::vector<Token> tokenize(std::string_view line);
 

@@ -146,12 +146,14 @@
   <ItemGroup>
     <ClCompile Include="Calculator.cpp" />
     <ClCompile Include="LineEditor.cpp" />
+    <ClCompile Include="MemoryFile.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Numerics.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Calculator.h" />
     <ClInclude Include="LineEditor.h" />
+    <ClInclude Include="MemoryFile.h" />
     <ClInclude Include="Numerics.h" />
   </ItemGroup>
   <ItemGroup>

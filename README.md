@@ -18,11 +18,12 @@ DEG> 3/
 - Numbers can be shown with fixed decimals, or in scientific or engineering notation
 - There are registers to keep values in, statistics with line fitting, and small programs
 - It can solve equations and work out integrals
+- Registers and programs are still there the next time you start it
 - Expressions can also be given on the command line, for quick sums and scripts
 
 ## Download
 
-Get `CCalc.exe` from the [latest release](https://github.com/DTBob/CCalc/releases/latest) and run it. There is nothing to install. It needs 64-bit Windows 10 or later.
+Get `CCalc.exe` from the [latest release](https://github.com/DTBob/CCalc/releases/latest) and run it. There is nothing to install, and the only file it creates is the one that [keeps your registers and programs](#between-sessions). It needs 64-bit Windows 10 or later.
 
 Windows may show a warning the first time you run it. To build it yourself instead, see [Building](#building).
 
@@ -222,6 +223,14 @@ The program can be undefined at the limits themselves, as 1/√x is at 0. The an
 
 Use `rad` for integrals of `sin`, `cos` and so on. In degrees, the answers are not the ones in textbooks.
 
+## Between sessions
+
+CCalc saves the registers and programs whenever they change, and brings them back the next time you start it. You can close the window at any time without losing them. The stack, the statistics, and the angle and display settings start afresh.
+
+They are in a small text file, `%LOCALAPPDATA%\CCalc\memory.txt`. Nothing in it leaves your PC. To forget everything, close CCalc and delete the file. To keep the file somewhere else, set the environment variable `CCALC_MEMORY` to its full path.
+
+If you have two windows open, each one saves only what you change in it. A window does not see what the other has saved until you start it again.
+
 ## Using it from the command line
 
 Give CCalc an expression and it prints the result and exits:
@@ -246,6 +255,8 @@ If several values are left on the stack, each is printed on its own line with le
 Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators.
 
 Input can also be redirected from a file or another program. Each line then runs as if you had pressed Enter after it, without colours or completion.
+
+Both ways can use the registers and programs that you have saved, so `CCalc 212 gsb c` works if you have stored a program c. They never change what is saved: a register or program set there is gone when CCalc exits.
 
 ## Commands
 
@@ -407,7 +418,7 @@ Values are 64-bit floating-point numbers, shown to 15 significant digits. The la
 
 CCalc does not copy the HP-15C key for key. The stack has no limit, numbers have 15 digits instead of 10, and `%` uses up both of its values. `solve` and `area` work to full accuracy whatever the display shows, and leave only the answer on the stack.
 
-It does not have complex numbers, matrices, or tests and loops in programs. Nothing is kept when you leave the calculator.
+It does not have complex numbers, matrices, or tests and loops in programs. The HP-15C keeps everything when you switch it off, but CCalc keeps only the registers and programs.
 
 ## Building
 
@@ -429,8 +440,9 @@ The x64 Release build also signs the program when the author's signing script is
 | --- | --- |
 | `Calculator.h`, `Calculator.cpp` | the calculator: the stack, the command table and the rules for reading a line |
 | `LineEditor.h`, `LineEditor.cpp` | console input: keys, colours, completion and history |
+| `MemoryFile.h`, `MemoryFile.cpp` | the file that keeps registers and programs between sessions |
 | `Numerics.h`, `Numerics.cpp` | finding roots and integrals |
-| `main.cpp` | connects the two, prints the stack and help, and handles command-line arguments |
+| `main.cpp` | connects these, prints the stack and help, and handles command-line arguments |
 | `CCalc.rc`, `CCalc.ico` | the program's icon |
 
 To add a function, add a line to the table in `Calculator::commands()`. Help, colouring and completion pick it up from there:

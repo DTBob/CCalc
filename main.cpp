@@ -112,6 +112,15 @@ namespace
         return completion;
     }
 
+    // What F1 to F10 type. They follow the order of the digits on the keyboard.
+    std::vector<std::string> functionKeys()
+    {
+        std::vector<std::string> commands;
+        for (const char program : std::string_view("1234567890"))
+            commands.push_back(std::format("gsb {}", program));
+        return commands;
+    }
+
     // Runs a line without waiting for Enter once more typing could not change it.
     // quit and exit do wait, because leaving loses the stack.
     bool runsAtOnce(const std::string& line)
@@ -171,6 +180,11 @@ namespace
             "or a letter.  fix 2   5 sto a   rcl a\n"
             "A program is a line of steps with a name. This one is x squared minus 2, and\n"
             "solve finds where it is 0:  lbl a sq 2 - rtn   1 2 solve a\n"
+            "In a program, the step after a test such as x<0? is skipped if the test is\n"
+            "false, and gto jumps to a lbl. This one counts down from x and adds up:\n"
+            "  lbl s sto i drop 0 lbl b rcl i + dse i gto b rtn   10 gsb s\n"
+            "A program stops at r/s so that you can type a number. Then r/s goes on:\n"
+            "  lbl t 0 lbl b r/s + gto b rtn   gsb t   5 r/s   7 r/s\n"
             "Registers and programs are still there the next time you start CCalc.\n"
             "\n"
             << Calculator::commandHelp() <<
@@ -179,6 +193,7 @@ namespace
             "             command that ran by itself is ignored.\n"
             "  Tab        finish the name being typed; again for the next one listed\n"
             "  Up, Down   go back to earlier lines\n"
+            "  F1 to F9   run programs 1 to 9: F1 is short for gsb 1. F10 runs program 0.\n"
             "  mem        show the registers, statistics and programs\n"
             "  help, ?    this list\n"
             "  quit, exit leave the calculator\n"
@@ -270,6 +285,12 @@ namespace
             return 1;
         }
 
+        if (const char name = calculator.waitingProgram())
+        {
+            std::cerr << std::format("Error: program {} is still waiting for r/s\n", name);
+            return 1;
+        }
+
         for (const Calculator::Entry& entry : calculator.stack())
             std::cout << calculator.format(entry.value) << '\n';
         return 0;
@@ -284,7 +305,7 @@ int main(int argc, char* argv[])
     Calculator calculator;
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 
-    LineEditor editor(highlight, complete, runsAtOnce);
+    LineEditor editor(highlight, complete, runsAtOnce, functionKeys());
     const MemoryFile memory;
     restoreMemory(calculator, memory);
     MemorySaver saver(calculator, memory);
@@ -326,6 +347,8 @@ int main(int argc, char* argv[])
         }
         if (const std::size_t count = calculator.dataCount(); count != dataBefore)
             std::cout << std::format("  {} data point{}\n", count, count == 1 ? "" : "s");
+        if (const char name = calculator.waitingProgram())
+            std::cout << std::format("  Program {} is waiting. Type r/s to go on.\n", name);
         printStack(calculator, editor.interactive());
         if (editor.interactive())
             saver.saveChanges();

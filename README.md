@@ -16,7 +16,7 @@ DEG> 3/
 - Matching commands are listed as you type, and Tab completes them
 - The stack shows which operation gave each value
 - Numbers can be shown with fixed decimals, or in scientific or engineering notation
-- There are registers to keep values in, statistics with line fitting, and small programs
+- There are registers to keep values in, statistics with line fitting, and small programs that can make decisions and repeat steps
 - It can solve equations and work out integrals
 - Registers and programs are still there the next time you start it
 - Expressions can also be given on the command line, for quick sums and scripts
@@ -92,6 +92,7 @@ A name that is not complete yet stays in the normal colour.
 | Tab, Shift+Tab | fill in the next or previous command in the list; with nothing to complete, Tab types a space |
 | Esc | after Tab, go back to what you typed; otherwise clear the line |
 | Up, Down | go through earlier lines |
+| F1 to F10 | run a [program](#programs): F1 to F9 are short for `gsb 1` to `gsb 9`, and F10 for `gsb 0` |
 | Left, Right, Home, End | move within the line |
 | Ctrl+Left, Ctrl+Right | move by a word |
 | Backspace, Delete | delete a character |
@@ -191,7 +192,83 @@ DEG> 212 gsb c
    1:                    100   212 gsb c
 ```
 
-Steps can be numbers and any commands except `undo` and `lbl`, including `sto`, `rcl` and `gsb` for other programs. To change a program, press Up to get its line back, edit it and press Enter. `lbl c rtn`, with no steps, removes it.
+If you name a program with a digit, a function key runs it. F1 is short for `gsb 1`, so after `lbl 1 32 - 5 * 9 / rtn` you can type 212 and press F1. F2 to F9 run programs 2 to 9, and F10 runs program 0. In the middle of writing a program, the key adds `gsb 1` as a step.
+
+Steps can be numbers and any commands except `undo`, including `sto`, `rcl` and `gsb` for other programs. To change a program, press Up to get its line back, edit it and press Enter. `lbl c rtn`, with no steps, removes it.
+
+### Making decisions
+
+A test compares x with 0 or with y. If it is true, the program goes on to the next step. If it is false, the program skips that step and goes on after it. This program changes the sign of x only if x is negative:
+
+```
+DEG> lbl n x<0? chs rtn
+  (empty)
+DEG> -5 gsb n
+   1:                      5   -5 gsb n
+DEG> 3 gsb n
+   2:                      5   -5 gsb n
+   1:                      3
+```
+
+The tests are `x=0?`, `x!=0?`, `x<0?`, `x<=0?`, `x>0?` and `x>=0?`, and the same with `y` in place of `0`. They leave the stack as it is. Values that are the same to 15 digits count as equal, so 0.1 + 0.2 is equal to 0.3.
+
+A `rtn` straight after a test does not end the program. It leaves the program early if the test is true. Any other `rtn` ends the program, so what comes after it is not part of it.
+
+### Repeating steps
+
+`gto` jumps to another place and goes on from there. That can be the start of the same program, as in this one, which finds the greatest common divisor of two numbers:
+
+```
+DEG> lbl g mod last swap x!=0? gto g drop rtn
+  (empty)
+DEG> 48 36 gsb g
+   1:                     12   48 36 gsb g
+```
+
+It can also be a `lbl` inside the program. This one has a loop that starts at `lbl b`, and adds up the squares of the numbers from x down to 1:
+
+```
+DEG> lbl s sto i drop 0 lbl b rcl i sq + dse i gto b rtn
+  (empty)
+DEG> 10 gsb s
+   1:                    385   10 gsb s
+```
+
+`dse i` takes 1 from register i. It skips the next step when the count reaches 0, which ends the loop. To count up, or in larger steps, store a number of the form *count.eeess*. The three digits *eee* are where to stop, and *ss* is the size of the step, or 1 if you leave it out. `isg` counts up and skips the next step once the count is past the end, so `1.00902 sto i` with `isg i` counts 1, 3, 5, 7, 9.
+
+If there is no such `lbl` in the program, `gto` goes to the program with that name and does not come back.
+
+A program that has not finished after 5 seconds is stopped, in case it never would. The stack is then as it was before you ran it.
+
+### Stopping for a number
+
+`r/s`, short for run/stop, stops a program so that you can type a number or do some sums. Type `r/s` again to go on. This one adds up as many numbers as you like:
+
+```
+DEG> lbl t 0 lbl b r/s + gto b rtn
+  (empty)
+DEG> gsb t
+  Program t is waiting. Type r/s to go on.
+   1:                      0   gsb t
+DEG> 5 r/s
+  Program t is waiting. Type r/s to go on.
+   1:                      5   0 5 r/s
+DEG> 70 r/s
+  Program t is waiting. Type r/s to go on.
+   1:                     75   5 70 r/s
+DEG> undo
+  Program t is waiting. Type r/s to go on.
+   1:                      5   0 5 r/s
+DEG> 7 r/s
+  Program t is waiting. Type r/s to go on.
+   1:                     12   5 7 r/s
+```
+
+As the example shows, `undo` takes you back to where the program stopped, so that you can correct a number. The program also goes on waiting if it fails after you type `r/s`.
+
+You can use CCalc as normal while a program waits, and even run other programs. If one of those stops as well, it takes the place of the first. Leaving CCalc ends the wait.
+
+A program cannot stop while `solve` or `area` is running it.
 
 ### Solving equations
 
@@ -252,9 +329,11 @@ Give CCalc an expression and it prints the result and exits:
 
 If several values are left on the stack, each is printed on its own line with level 1 last. Errors go to standard error and the exit code is 1; otherwise it is 0. `CCalc --help` prints the list of commands.
 
-Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators.
+Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators. In all of them, a test that contains `<`, `>` or `!` needs quotes.
 
 Input can also be redirected from a file or another program. Each line then runs as if you had pressed Enter after it, without colours or completion.
+
+To give a program the numbers it stops for, type them on the same line, as in `CCalc 250 gsb v 1.1 r/s`. It is an error if a program is still waiting at the end.
 
 Both ways can use the registers and programs that you have saved, so `CCalc 212 gsb c` works if you have stored a program c. They never change what is saved: a register or program set there is gone when CCalc exits.
 
@@ -394,11 +473,28 @@ With pairs of values, `mean` and `sdev` give the answer for x on level 1 and for
 
 | Command | What it does |
 | --- | --- |
-| `lbl p` | start a program |
-| `rtn` | end it |
+| `lbl p` | start a program, or mark a place inside one |
+| `rtn` | end it, or leave it early if it comes after a test |
 | `gsb p`, `run p` | run it |
 | `solve p` | find where it gives 0, starting from the guesses y and x |
 | `area p` | its integral from y to x |
+| `r/s` | in a program, stop and wait; at the prompt, go on with the program that is waiting |
+
+### Tests and loops
+
+These only work inside a program.
+
+| Command | What it does |
+| --- | --- |
+| `x=0?`, `x!=0?` | run the next step only if x is 0, or is not 0 |
+| `x<0?`, `x<=0?` | only if x is less than 0, or at most 0 |
+| `x>0?`, `x>=0?` | only if x is more than 0, or at least 0 |
+| `x=y?`, `x!=y?` | only if x is equal to y, or is not |
+| `x<y?`, `x<=y?` | only if x is less than y, or at most y |
+| `x>y?`, `x>=y?` | only if x is more than y, or at least y |
+| `gto p` | go on from `lbl p` |
+| `dse r` | count down in a register, and skip the next step at the end |
+| `isg r` | count up in a register, and skip the next step after the end |
 
 ### Other
 
@@ -418,7 +514,9 @@ Values are 64-bit floating-point numbers, shown to 15 significant digits. The la
 
 CCalc does not copy the HP-15C key for key. The stack has no limit, numbers have 15 digits instead of 10, and `%` uses up both of its values. `solve` and `area` work to full accuracy whatever the display shows, and leave only the answer on the stack.
 
-It does not have complex numbers, matrices, or tests and loops in programs. The HP-15C keeps everything when you switch it off, but CCalc keeps only the registers and programs.
+Programs can run each other up to 100 levels deep instead of 7. A line in CCalc holds a whole program, so `lbl` names are its own, and `gto` looks for them there first.
+
+It does not have complex numbers, matrices, flags or indirect addressing. The HP-15C keeps everything when you switch it off, but CCalc keeps only the registers and programs.
 
 ## Building
 

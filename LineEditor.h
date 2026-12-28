@@ -40,7 +40,8 @@ public:
     // whenever a character is typed at the end of the line.
     using Finisher = std::function<bool(const std::string& line)>;
 
-    LineEditor(Highlighter highlighter, Completer completer, Finisher finisher);
+    // The function keys type the given commands, starting with F1.
+    LineEditor(Highlighter highlighter, Completer completer, Finisher finisher, std::vector<std::string> functionKeys);
     ~LineEditor();
     LineEditor(const LineEditor&) = delete;
     LineEditor& operator=(const LineEditor&) = delete;
@@ -57,6 +58,8 @@ private:
     enum class Result { Editing, Accepted, Cancelled };
 
     Result handleKey(const Key& key);
+    Result typeCommand(const std::string& command);
+    Result acceptIfFinished();
     void insert(char c);
     void erase(std::size_t position);
     void moveTo(std::size_t position);
@@ -72,6 +75,7 @@ private:
     Highlighter highlighter_;
     Completer completer_;
     Finisher finisher_;
+    std::vector<std::string> functionKeys_;
 
     bool interactive_ = false;
     unsigned long outputMode_ = 0;  // the console's own setting, to put back

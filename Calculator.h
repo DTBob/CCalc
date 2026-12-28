@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <map>
+#include <memory>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -51,7 +53,7 @@ public:
         double value = 0.0;                // for a Number
         const Command* command = nullptr;  // for an Operator, Function or Constant
         char argument = '\0';              // the 2 in "fix 2" or the a in "sto a"
-        std::string error;                 // for Unfinished and Invalid
+        std::string error;                 // why the line cannot run, if this token is the reason
     };
 
     struct Suggestion
@@ -71,6 +73,9 @@ public:
     const std::vector<Entry>& stack() const { return state_.stack; }
 
     AngleMode angleMode() const { return angleMode_; }
+
+    // The program that is waiting at a r/s, if the last line left it there, or '\0'.
+    char waitingProgram() const { return reportWaiting_ && !state_.waiting.empty() ? state_.waiting.front().name : '\0'; }
 
     // How many points the statistics hold.
     std::size_t dataCount() const { return state_.data.size(); }
@@ -120,6 +125,23 @@ private:
         bool operator==(const DataPoint&) const = default;
     };
 
+    struct Program
+    {
+        std::vector<Token> steps;
+        std::string text;
+    };
+
+    // A program that is running, and how far it has got. It keeps its steps even if the
+    // user stores another program with the same name while it waits.
+    struct Frame
+    {
+        std::shared_ptr<const Program> program;
+        char name = '\0';
+        std::size_t next = 0;  // index into program->steps
+
+        bool operator==(const Frame&) const = default;
+    };
+
     // Everything that undo puts back.
     struct State
     {
@@ -128,14 +150,9 @@ private:
         std::vector<DataPoint> data;
         bool paired = false;                 // the data has y values as well as x
         double lastX = 0.0;                  // level 1 before the last calculation
+        std::vector<Frame> waiting;          // stopped at a r/s; each ran the one after it
 
         bool operator==(const State&) const = default;
-    };
-
-    struct Program
-    {
-        std::vector<Token> steps;
-        std::string text;
     };
 
     // Sums of squares about the means, for statistics.
@@ -153,13 +170,20 @@ private:
     static void readArgument(std::string_view line, Token& token);
     static void checkPrograms(std::vector<Token>& tokens);
 
-    void step(const Token& token);
-    void run(const Token& token);
+    // These return false if the token is a test that is not true, so that the
+    // program has to skip its next step.
+    bool step(const Token& token);
+    bool run(const Token& token);
+    void countStep();
     void push(double value, std::string origin = {});
     double pop();
 
     double& storage(char name);
     void store(char name, double value);
+
+    int compareWithZero() const;
+    int compareWithY() const;
+    bool count(char name, int direction);
 
     void addPoint(bool paired);
     void removePoint(bool paired);
@@ -171,9 +195,11 @@ private:
     double estimate(double x) const;
     double correlation() const;
 
-    const Program& program(char name) const;
-    void runProgram(char name);
+    std::shared_ptr<const Program> program(char name) const;
+    void runFrames(std::vector<Frame>& frames);
+    void runAndMark(std::vector<Frame>& frames, const std::string& command);
     void callProgram(char name);
+    void resumeProgram();
     double valueOfProgram(char name, double x);
     void solve(char name, const std::string& origin);
     void integrateProgram(char name, const std::string& origin);
@@ -189,9 +215,11 @@ private:
     State undo_;  // the state before the last line that changed it
     AngleMode angleMode_ = AngleMode::Degrees;
     Display display_;
-    std::map<char, Program> programs_;
+    std::map<char, std::shared_ptr<const Program>> programs_;
     std::mt19937_64 random_{ std::random_device{}() };
 
+    bool reportWaiting_ = false;
     int depth_ = 0;       // how many programs are running, one inside another
     long long steps_ = 0; // how many steps the current line has run
+    std::chrono::steady_clock::time_point deadline_;  // when to give up on the line
 };

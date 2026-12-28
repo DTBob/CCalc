@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <format>
@@ -18,11 +19,18 @@ namespace
     constexpr double DegreesPerRadian = 180.0 / std::numbers::pi;
     constexpr double NotANumber = std::numeric_limits<double>::quiet_NaN();
 
-    constexpr long long MaxSteps = 20'000'000;  // in one line, counting those inside programs
-    constexpr int MaxDepth = 20;                // of programs running other programs
+    // What programs are allowed, so that a mistake in one cannot hang the calculator.
+#ifdef _DEBUG
+    constexpr std::chrono::seconds MaxTime{ 20 };  // for one line; Debug builds are far slower
+#else
+    constexpr std::chrono::seconds MaxTime{ 5 };
+#endif
+    constexpr int MaxDepth = 100;  // of programs running other programs
+    constexpr std::size_t MaxStack = 100'000;
 
-    // A program that would never finish. Unlike other errors, solve does not work around it.
-    class RunawayError : public CalcError
+    // Something wrong with how a program runs, such as never finishing. Unlike other
+    // errors, solve does not work around it.
+    class ProgramError : public CalcError
     {
     public:
         using CalcError::CalcError;
@@ -176,6 +184,15 @@ namespace
         return result;
     }
 
+    // Negative, 0 or positive as x is less than, equal to or greater than y. Values that
+    // are the same to 15 digits count as equal, so that 0.1 0.2 + is equal to 0.3.
+    int compare(double x, double y)
+    {
+        if (x == y || (std::fabs(x - y) < 1e-13 * std::fabs(x) && formatNumber(x) == formatNumber(y)))
+            return 0;
+        return x < y ? -1 : 1;
+    }
+
     void requireCounts(double y, double x)
     {
         if (x < 0.0 || y < 0.0 || x != std::floor(x) || y != std::floor(y))
@@ -262,17 +279,18 @@ namespace
         }
     }
 
-    // Adds one to a counter for as long as it exists.
-    class Counted
+    // Puts a variable back to what it was at the end of the block.
+    class Restored
     {
     public:
-        explicit Counted(int& counter) : counter_(counter) { ++counter_; }
-        ~Counted() { --counter_; }
-        Counted(const Counted&) = delete;
-        Counted& operator=(const Counted&) = delete;
+        explicit Restored(int& variable) : variable_(variable), before_(variable) {}
+        ~Restored() { variable_ = before_; }
+        Restored(const Restored&) = delete;
+        Restored& operator=(const Restored&) = delete;
 
     private:
-        int& counter_;
+        int& variable_;
+        int before_;
     };
 }
 
@@ -302,14 +320,23 @@ struct Calculator::Command
         std::size_t arity;
         void (*run)(Calculator&, char argument, const std::string& origin);
     };
-    struct ProgramStart {};
+    struct ProgramStart {};  // inside a program, a place to jump to
     struct ProgramEnd {};
+    struct Jump {};
+    struct Call {};   // runs a program
+    struct Pause {};  // stops a program, or goes on with it from the prompt
+    struct Test  // the program's next step runs only if this is true
+    {
+        Argument argument;
+        std::size_t arity;
+        bool (*isTrue)(Calculator&, char argument);
+    };
 
     std::string_view group;
     std::string_view name;
     std::string_view alias;
     std::string_view help;
-    std::variant<double, Unary, Binary, Dependent, Conversion, Action, ArgumentAction, ProgramStart, ProgramEnd> operation;  // a double is a constant
+    std::variant<double, Unary, Binary, Dependent, Conversion, Action, ArgumentAction, ProgramStart, ProgramEnd, Jump, Call, Pause, Test> operation;  // a double is a constant
 
     template <typename Kind>
     bool is() const { return std::holds_alternative<Kind>(operation); }
@@ -320,6 +347,8 @@ struct Calculator::Command
             return action->arity;
         if (const auto* action = std::get_if<ArgumentAction>(&operation))
             return action->arity;
+        if (const auto* test = std::get_if<Test>(&operation))
+            return test->arity;
         return is<Binary>() || is<Conversion>() ? 2 : is<Unary>() || is<Dependent>() ? 1 : 0;
     }
 
@@ -327,15 +356,41 @@ struct Calculator::Command
     {
         if (const auto* action = std::get_if<ArgumentAction>(&operation))
             return action->argument;
-        return is<ProgramStart>() ? Argument::Program : Argument::None;
+        if (const auto* test = std::get_if<Test>(&operation))
+            return test->argument;
+        return is<ProgramStart>() || is<Jump>() || is<Call>() ? Argument::Program : Argument::None;
     }
 };
+
+namespace
+{
+    template <typename Kind>
+    bool isA(const Calculator::Token& token)
+    {
+        return token.command && token.command->is<Kind>();
+    }
+
+    // Finds the rtn that ends a program, given where its steps start. A rtn straight
+    // after a test does not end it: it only returns early if the test is true.
+    using TokenIterator = std::vector<Calculator::Token>::const_iterator;
+    TokenIterator endOfProgram(TokenIterator first, TokenIterator last)
+    {
+        for (auto token = first; token != last; ++token)
+        {
+            if (isA<Calculator::Command::ProgramEnd>(*token)
+                && (token == first || !isA<Calculator::Command::Test>(*(token - 1))))
+                return token;
+        }
+        return last;
+    }
+}
 
 std::span<const Calculator::Command> Calculator::commands()
 {
     using Action = Command::Action;
     using Conversion = Command::Conversion;
     using WithArgument = Command::ArgumentAction;
+    using Test = Command::Test;
     using enum Command::Argument;
 
     static constexpr Command table[] = {
@@ -395,14 +450,14 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Constants", "pi", "", "3.14159...", std::numbers::pi },
         { "Constants", "e", "", "2.71828...", std::numbers::e },
 
-        { "Stack", "dup", "", "copy level 1", Action{ 1, [](Calculator& c) { c.state_.stack.push_back(c.state_.stack.back()); } } },
+        { "Stack", "dup", "", "copy level 1", Action{ 1, [](Calculator& c) { const Entry top = c.state_.stack.back(); c.push(top.value, top.origin); } } },
         { "Stack", "drop", "", "remove level 1", Action{ 1, [](Calculator& c) { c.pop(); } } },
         { "Stack", "swap", "", "exchange levels 1 and 2", Action{ 2, [](Calculator& c) { std::iter_swap(c.state_.stack.end() - 1, c.state_.stack.end() - 2); } } },
         { "Stack", "last", "lstx", "x of the last calculation", Action{ 0, [](Calculator& c) { c.push(c.state_.lastX, "last"); } } },
         { "Stack", "roll", "", "level 1 to the far end", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.end() - 1, c.state_.stack.end()); } } },
         { "Stack", "unroll", "", "the far end to level 1", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.begin() + 1, c.state_.stack.end()); } } },
         { "Stack", "clear", "clr", "empty the stack", Action{ 0, [](Calculator& c) { c.state_.stack.clear(); } } },
-        { "Stack", "undo", "", "undo the last line", Action{ 0, [](Calculator& c) { c.state_ = c.undo_; } } },
+        { "Stack", "undo", "", "undo the last line", Action{ 0, [](Calculator& c) { c.state_ = c.undo_; c.reportWaiting_ = true; } } },
 
         { "Display", "fix", "", "n decimal places", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Fixed, n - '0' }; } } },
         { "Display", "sci", "", "scientific, n decimal places", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Scientific, n - '0' }; } } },
@@ -435,9 +490,26 @@ std::span<const Calculator::Command> Calculator::commands()
 
         { "Programs", "lbl", "", "start of program p", Command::ProgramStart{} },
         { "Programs", "rtn", "", "end of the program", Command::ProgramEnd{} },
-        { "Programs", "gsb", "run", "run program p", WithArgument{ Program, 0, [](Calculator& c, char p, const std::string&) { c.callProgram(p); } } },
+        { "Programs", "gsb", "run", "run program p", Command::Call{} },
         { "Programs", "solve", "", "where p gives 0, near y, x", WithArgument{ Program, 2, [](Calculator& c, char p, const std::string& origin) { c.solve(p, origin); } } },
         { "Programs", "area", "", "integral of p, y to x", WithArgument{ Program, 2, [](Calculator& c, char p, const std::string& origin) { c.integrateProgram(p, origin); } } },
+        { "Programs", "r/s", "", "stop a program, or go on", Command::Pause{} },
+
+        { "Tests and loops", "x=0?", "", "next step only if x = 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() == 0; } } },
+        { "Tests and loops", "x!=0?", "", "if x is not 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() != 0; } } },
+        { "Tests and loops", "x<0?", "", "if x < 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() < 0; } } },
+        { "Tests and loops", "x<=0?", "", "if x <= 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() <= 0; } } },
+        { "Tests and loops", "x>0?", "", "if x > 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() > 0; } } },
+        { "Tests and loops", "x>=0?", "", "if x >= 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() >= 0; } } },
+        { "Tests and loops", "x=y?", "", "if x = y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() == 0; } } },
+        { "Tests and loops", "x!=y?", "", "if x is not y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() != 0; } } },
+        { "Tests and loops", "x<y?", "", "if x < y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() < 0; } } },
+        { "Tests and loops", "x<=y?", "", "if x <= y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() <= 0; } } },
+        { "Tests and loops", "x>y?", "", "if x > y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() > 0; } } },
+        { "Tests and loops", "x>=y?", "", "if x >= y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() >= 0; } } },
+        { "Tests and loops", "dse", "", "count r down, skip at end", Test{ Register, 0, [](Calculator& c, char r) { return c.count(r, -1); } } },
+        { "Tests and loops", "isg", "", "count r up, skip at end", Test{ Register, 0, [](Calculator& c, char r) { return c.count(r, 1); } } },
+        { "Tests and loops", "gto", "", "go to lbl p", Command::Jump{} },
     };
     return table;
 }
@@ -461,6 +533,27 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
 
     const auto at = [&](std::size_t i) { return i < line.size() ? line[i] : '\0'; };
     const auto startsNumber = [&](std::size_t i) { return isDigit(at(i)) || at(i) == '.'; };
+
+    // The length of a name with symbols in it, such as sto+, r/s or x<=y?, or 0. The
+    // start of one at the end of the line counts too, so that it can be finished, and
+    // so does anything that looks like a test.
+    const auto symbolName = [&](std::size_t i)
+    {
+        const std::string_view rest = line.substr(i);
+        std::size_t length = 0;
+        for (const Command& command : commands())
+        {
+            for (const std::string_view name : { command.name, command.alias })
+            {
+                const bool hasSymbol = !std::ranges::all_of(name, [](char c) { return isLetter(c) || isDigit(c); });
+                if (hasSymbol && (rest.starts_with(name) || name.starts_with(rest)))
+                    length = std::max(length, std::min(name.size(), rest.size()));
+            }
+        }
+        if (length == 0 && rest.starts_with('x') && rest.find_first_of("<>=!") == 1)
+            length = std::min(rest.find_first_of(" \t"), rest.size());
+        return length;
+    };
 
     while (pos < line.size())
     {
@@ -511,9 +604,8 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
             while (isName && (isLetter(at(pos + token.length)) || isDigit(at(pos + token.length))))
                 ++token.length;
 
-            // Some names end with a symbol, such as sto+ and sum-.
-            if (isName && pos + token.length < line.size() && find(line.substr(pos, token.length + 1)))
-                ++token.length;
+            if (isName)
+                token.length = std::max(token.length, symbolName(pos));
 
             const std::string_view name = line.substr(pos, token.length);
             token.command = find(name);
@@ -587,23 +679,33 @@ void Calculator::readArgument(std::string_view line, Token& token)
 // Marks anything out of place in or around a program.
 void Calculator::checkPrograms(std::vector<Token>& tokens)
 {
-    bool inProgram = false;
+    std::string labels;  // of the program being read, starting with its own name
+    const Token* previous = nullptr;
     for (Token& token : tokens)
     {
+        const bool afterTest = previous && previous->error.empty() && isA<Command::Test>(*previous);
+        previous = &token;
         if (!token.command || !token.error.empty())
             continue;
 
-        if (token.command->is<Command::ProgramStart>())
+        const bool inProgram = !labels.empty();
+        if (isA<Command::ProgramStart>(token))
         {
-            if (inProgram)
-                token.error = "lbl: end the program before this one with rtn";
-            inProgram = true;
+            if (labels.find(token.argument) != std::string::npos)
+                token.error = std::format("lbl {}: this program already has a lbl {}", token.argument, token.argument);
+            labels += token.argument;
         }
-        else if (token.command->is<Command::ProgramEnd>())
+        else if (isA<Command::ProgramEnd>(token))
         {
             if (!inProgram)
                 token.error = "rtn: only ends a program that starts with lbl";
-            inProgram = false;
+            if (!afterTest)
+                labels.clear();
+        }
+        else if (isA<Command::Test>(token) || isA<Command::Jump>(token))
+        {
+            if (!inProgram)
+                token.error = std::format("{}: only works inside a program", token.command->name);
         }
         else if (inProgram && token.command->name == "undo")
         {
@@ -613,12 +715,18 @@ void Calculator::checkPrograms(std::vector<Token>& tokens)
             token.kind = Token::Kind::Invalid;
     }
 
-    if (!tokens.empty() && tokens.back().error.empty() && tokens.back().command
-        && tokens.back().command->is<Command::ProgramStart>())
+    if (tokens.empty() || !tokens.back().error.empty())
+        return;
+    Token& last = tokens.back();
+    if (isA<Command::ProgramStart>(last) && labels.size() == 1)
     {
-        tokens.back().kind = Token::Kind::Unfinished;
-        tokens.back().error = std::format("lbl {} needs its steps on the same line, such as lbl {} sq 2 - rtn",
-            tokens.back().argument, tokens.back().argument);
+        last.kind = Token::Kind::Unfinished;
+        last.error = std::format("lbl {} needs its steps on the same line, such as lbl {} sq 2 - rtn", last.argument, last.argument);
+    }
+    else if (isA<Command::Test>(last))
+    {
+        // It keeps its kind, as the name itself is right.
+        last.error = std::format("{} needs a step after it, to run if it is true", last.command->name);
     }
 }
 
@@ -628,17 +736,17 @@ bool Calculator::readyToRun(std::string_view line)
     if (tokens.empty() || !std::ranges::all_of(tokens, &std::string::empty, &Token::error))
         return false;
 
-    bool inProgram = false;
-    for (const Token& token : tokens)
+    for (auto token = tokens.begin(); token != tokens.end(); ++token)
     {
-        if (token.command && token.command->is<Command::ProgramStart>())
-            inProgram = true;
-        else if (token.command && token.command->is<Command::ProgramEnd>())
-            inProgram = false;
+        if (!isA<Command::ProgramStart>(*token))
+            continue;
+        token = endOfProgram(token + 1, tokens.end());
+        if (token == tokens.end())
+            return false;
     }
 
     const Token& last = tokens.back();
-    if (inProgram || !last.command)
+    if (!last.command)
         return false;
     if (last.begin + last.length < line.size())
         return true;  // followed by a space
@@ -688,12 +796,14 @@ void Calculator::evaluate(std::string_view line)
             undo_ = before;
     };
 
+    reportWaiting_ = false;
     steps_ = 0;
+    deadline_ = std::chrono::steady_clock::now() + MaxTime;
     try
     {
         for (auto token = tokens.begin(); token != tokens.end(); ++token)
         {
-            if (!token->command || !token->command->is<Command::ProgramStart>())
+            if (!isA<Command::ProgramStart>(*token))
             {
                 step(*token);
                 continue;
@@ -701,12 +811,11 @@ void Calculator::evaluate(std::string_view line)
 
             // Keep the steps up to rtn, or up to the end of the line, for later.
             const auto first = token + 1;
-            const auto last = std::find_if(first, tokens.end(),
-                [](const Token& t) { return t.command && t.command->is<Command::ProgramEnd>(); });
+            const auto last = endOfProgram(first, tokens.end());
             if (first == last)
                 programs_.erase(token->argument);
             else
-                programs_[token->argument] = { { first, last }, std::string(line.substr(first->begin, (last - 1)->begin + (last - 1)->length - first->begin)) };
+                programs_[token->argument] = std::make_shared<const Program>(std::vector<Token>(first, last), std::string(line.substr(first->begin, (last - 1)->begin + (last - 1)->length - first->begin)));
             if (last == tokens.end())
                 break;
             token = last;
@@ -720,17 +829,23 @@ void Calculator::evaluate(std::string_view line)
     rememberForUndo();
 }
 
-void Calculator::step(const Token& token)
+bool Calculator::step(const Token& token)
 {
-    if (++steps_ > MaxSteps)
-        throw RunawayError("stopped, because this was taking too long");
+    countStep();
     if (token.command)
-        run(token);
-    else
-        push(token.value);
+        return run(token);
+    push(token.value);
+    return true;
 }
 
-void Calculator::run(const Token& token)
+void Calculator::countStep()
+{
+    // Looking at the clock takes longer than many steps do, so only now and then.
+    if (++steps_ % 64 == 0 && std::chrono::steady_clock::now() > deadline_)
+        throw ProgramError(std::format("stopped after {} seconds, in case this would never end", MaxTime.count()));
+}
+
+bool Calculator::run(const Token& token)
 {
     const Command& command = *token.command;
     const auto name = [&]
@@ -753,9 +868,22 @@ void Calculator::run(const Token& token)
         origin += name();
     }
 
-    const std::vector<Entry> before = stack;
+    // An error puts back what was on the stack. If it is inside a program, whatever
+    // ran the program does that.
+    std::vector<Entry> before;
+    if (depth_ == 0)
+        before = stack;
+    const auto putBack = [&]
+    {
+        if (depth_ == 0)
+            stack = before;
+    };
+
     try
     {
+        if (const auto* test = std::get_if<Command::Test>(&command.operation))
+            return test->isTrue(*this, token.argument);
+
         if (const auto* constant = std::get_if<double>(&command.operation))
         {
             push(*constant, origin);
@@ -767,6 +895,14 @@ void Calculator::run(const Token& token)
         else if (const auto* withArgument = std::get_if<Command::ArgumentAction>(&command.operation))
         {
             withArgument->run(*this, token.argument, origin);
+        }
+        else if (command.is<Command::Call>())
+        {
+            callProgram(token.argument);
+        }
+        else if (command.is<Command::Pause>())
+        {
+            resumeProgram();
         }
         else
         {
@@ -793,16 +929,17 @@ void Calculator::run(const Token& token)
             state_.lastX = x;
         }
     }
-    catch (const RunawayError&)
+    catch (const ProgramError&)
     {
-        stack = before;
+        putBack();
         throw;
     }
     catch (const CalcError& error)
     {
-        stack = before;
+        putBack();
         throw CalcError(std::format("{}: {}", name(), error.what()));
     }
+    return true;
 }
 
 // Only finite values ever reach the stack.
@@ -812,6 +949,8 @@ void Calculator::push(double value, std::string origin)
         throw CalcError("not defined for this value");
     if (std::isinf(value))
         throw CalcError("result is infinite or too large");
+    if (depth_ > 0 && state_.stack.size() >= MaxStack)
+        throw ProgramError(std::format("stopped, because the program has put {} values on the stack", MaxStack));
     if (value == 0.0)
         value = 0.0;  // turns -0 into 0
     state_.stack.push_back({ value, std::move(origin) });
@@ -834,6 +973,30 @@ void Calculator::store(char name, double value)
     if (!std::isfinite(value))
         throw CalcError("result is infinite or too large");
     storage(name) = value;
+}
+
+int Calculator::compareWithZero() const
+{
+    return compare(state_.stack.back().value, 0.0);
+}
+
+int Calculator::compareWithY() const
+{
+    return compare(state_.stack.back().value, state_.stack[state_.stack.size() - 2].value);
+}
+
+// Moves a loop counter on by one step, up or down, and returns whether the loop goes
+// on. As on the HP-15C, the register holds nnnnn.xxxyy: the count, the count to end at
+// and the size of the step, where 00 means 1. So 10 counts down to 0 in steps of 1.
+bool Calculator::count(char name, int direction)
+{
+    const double value = storage(name);
+    const double control = std::floor(scaledFraction(std::fabs(value), 100000.0));  // xxxyy
+    const double end = std::floor(control / 100.0);
+    const double size = control - end * 100.0;
+    const double next = std::trunc(value) + direction * (size == 0.0 ? 1.0 : size);
+    store(name, next < 0.0 ? next - control / 100000.0 : next + control / 100000.0);
+    return direction > 0 ? next <= end : next > end;
 }
 
 Calculator::DataPoint Calculator::popPoint(bool paired)
@@ -938,7 +1101,7 @@ double Calculator::correlation() const
     return std::clamp(s.xy / (std::sqrt(s.xx) * std::sqrt(s.yy)), -1.0, 1.0);
 }
 
-const Calculator::Program& Calculator::program(char name) const
+std::shared_ptr<const Calculator::Program> Calculator::program(char name) const
 {
     const auto found = programs_.find(name);
     if (found == programs_.end())
@@ -946,21 +1109,105 @@ const Calculator::Program& Calculator::program(char name) const
     return found->second;
 }
 
-void Calculator::runProgram(char name)
+// Runs the last of the programs, then goes on with the one that ran it, and so on. It
+// returns when none are left, or at a r/s, with the programs ready to go on from there.
+void Calculator::runFrames(std::vector<Frame>& frames)
 {
-    const Counted running(depth_);
-    if (depth_ > MaxDepth)
-        throw RunawayError("programs run each other without end");
-    for (const Token& token : program(name).steps)
-        step(token);
+    const Restored depth(depth_);
+    const auto deeper = [&](std::size_t programs)
+    {
+        depth_ += static_cast<int>(programs);
+        if (depth_ > MaxDepth)
+            throw ProgramError("stopped, because too many programs were running inside each other");
+    };
+    deeper(frames.size());
+
+    try
+    {
+        while (!frames.empty())
+        {
+            Frame& frame = frames.back();
+            const std::vector<Token>& steps = frame.program->steps;
+            if (frame.next >= steps.size() || isA<Command::ProgramEnd>(steps[frame.next]))
+            {
+                frames.pop_back();
+                --depth_;
+                continue;
+            }
+
+            const Token& token = steps[frame.next++];
+            if (isA<Command::ProgramStart>(token))
+                continue;
+            if (isA<Command::Pause>(token))
+                return;
+
+            if (isA<Command::Call>(token))
+            {
+                countStep();
+                if (!programs_.contains(token.argument))
+                    throw CalcError(std::format("gsb {}: there is no such program", token.argument));
+                deeper(1);
+                frames.push_back({ program(token.argument), token.argument });
+            }
+            else if (isA<Command::Jump>(token))
+            {
+                // To a label in this program, or else to the start of the program with that name.
+                countStep();
+                const char target = token.argument;
+                const auto label = std::ranges::find_if(steps, [&](const Token& other)
+                {
+                    return isA<Command::ProgramStart>(other) && other.argument == target;
+                });
+                if (label == steps.end() && !programs_.contains(target))
+                    throw CalcError(std::format("gto {}: there is no such label or program", target));
+                if (label != steps.end())
+                    frame.next = label - steps.begin() + 1;
+                else
+                    frame = { program(target), frame.name };
+            }
+            else if (!step(token))
+            {
+                ++frame.next;
+            }
+        }
+    }
+    catch (const ProgramError&)
+    {
+        throw;
+    }
+    catch (const CalcError& error)
+    {
+        if (frames.size() < 2)
+            throw;
+        throw CalcError(std::format("gsb {}: {}", frames.back().name, error.what()));
+    }
 }
 
+// Starts a program from the prompt.
 void Calculator::callProgram(char name)
 {
+    std::vector<Frame> frames{ { program(name), name } };
+    runAndMark(frames, std::format("gsb {}", name));
+    if (!frames.empty())
+        state_.waiting = std::move(frames);
+}
+
+// Goes on with the program that is waiting. If it fails, it still waits where it was.
+void Calculator::resumeProgram()
+{
+    if (state_.waiting.empty())
+        throw CalcError("no program is waiting");
+    reportWaiting_ = true;  // in case it fails
+    std::vector<Frame> frames = state_.waiting;
+    runAndMark(frames, "r/s");
+    state_.waiting = std::move(frames);
+}
+
+void Calculator::runAndMark(std::vector<Frame>& frames, const std::string& command)
+{
     const std::vector<Entry> before = state_.stack;
-    runProgram(name);
-    if (depth_ > 0)
-        return;
+    runFrames(frames);
+    reportWaiting_ = !frames.empty();
 
     // Whatever the program left is marked with the values that it used.
     const auto [used, left] = std::ranges::mismatch(before, state_.stack);
@@ -970,7 +1217,7 @@ void Calculator::callProgram(char name)
         for (auto entry = used; entry != before.end(); ++entry)
             origin += formatNumber(entry->value) + ' ';
     }
-    origin += std::format("gsb {}", name);
+    origin += command;
     for (auto entry = left; entry != state_.stack.end(); ++entry)
         entry->origin = origin;
 }
@@ -993,7 +1240,10 @@ double Calculator::valueOfProgram(char name, double x)
     };
 
     const Restore restore{ *this, std::exchange(state_.stack, std::vector<Entry>(4, Entry{ x, {} })), state_.lastX };
-    runProgram(name);
+    std::vector<Frame> frames{ { program(name), name } };
+    runFrames(frames);
+    if (!frames.empty())
+        throw ProgramError("a program cannot stop at a r/s while solve or area is running it");
     if (state_.stack.empty())
         throw CalcError("the program leaves nothing on the stack");
     return state_.stack.back().value;
@@ -1012,7 +1262,7 @@ void Calculator::solve(char name, const std::string& origin)
         {
             return valueOfProgram(name, at);
         }
-        catch (const RunawayError&)
+        catch (const ProgramError&)
         {
             throw;
         }
@@ -1042,7 +1292,7 @@ void Calculator::integrateProgram(char name, const std::string& origin)
         {
             return valueOfProgram(name, at);
         }
-        catch (const RunawayError&)
+        catch (const ProgramError&)
         {
             throw;
         }
@@ -1148,7 +1398,7 @@ std::string Calculator::memoryList() const
     if (!programs_.empty())
         text += "Programs\n";
     for (const auto& [name, stored] : programs_)
-        text += std::format("  lbl {} {} rtn\n", name, stored.text);
+        text += std::format("  lbl {} {} rtn\n", name, stored->text);
     return text;
 }
 
@@ -1161,7 +1411,7 @@ std::map<std::string, std::string> Calculator::stored() const
             items[std::format("register {}", registerName(i))] = std::format("{}", state_.registers[i]);  // every digit
     }
     for (const auto& [name, stored] : programs_)
-        items[std::format("program {}", name)] = stored.text;
+        items[std::format("program {}", name)] = stored->text;
     return items;
 }
 
@@ -1184,11 +1434,10 @@ bool Calculator::restore(std::string_view name, std::string_view text)
     if (name == std::format("program {}", letter))
     {
         const std::vector<Token> tokens = tokenize(std::format("lbl {} {} rtn", letter, text));
-        const auto isEnd = [](const Token& token) { return token.command && token.command->is<Command::ProgramEnd>(); };
         if (tokens.size() < 3 || !std::ranges::all_of(tokens, &std::string::empty, &Token::error)
-            || std::ranges::find_if(tokens, isEnd) != tokens.end() - 1)
+            || endOfProgram(tokens.begin() + 1, tokens.end()) != tokens.end() - 1)
             return false;
-        programs_[letter] = { { tokens.begin() + 1, tokens.end() - 1 }, std::string(text) };
+        programs_[letter] = std::make_shared<const Program>(std::vector<Token>(tokens.begin() + 1, tokens.end() - 1), std::string(text));
         return true;
     }
     return false;

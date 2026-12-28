@@ -74,8 +74,9 @@ namespace
     bool isBlank(const std::string& text) { return text.find_first_not_of(' ') == std::string::npos; }
 }
 
-LineEditor::LineEditor(Highlighter highlighter, Completer completer, Finisher finisher)
-    : highlighter_(std::move(highlighter)), completer_(std::move(completer)), finisher_(std::move(finisher))
+LineEditor::LineEditor(Highlighter highlighter, Completer completer, Finisher finisher, std::vector<std::string> functionKeys)
+    : highlighter_(std::move(highlighter)), completer_(std::move(completer)), finisher_(std::move(finisher)),
+      functionKeys_(std::move(functionKeys))
 {
     const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD inputMode = 0;
@@ -187,13 +188,36 @@ LineEditor::Result LineEditor::handleKey(const Key& key)
         return Result::Editing;
     }
 
+    const bool plain = !key.alt && !key.ctrl && !key.shift;
+    if (plain && key.code >= VK_F1 && key.code < VK_F1 + functionKeys_.size())
+        return typeCommand(functionKeys_[key.code - VK_F1]);
+
     // Nothing outside ASCII means anything here. Keep a marker instead of dropping
     // it, so that pasting 5 and 3 around an unusual minus sign cannot become 53.
     if (key.character < L' ' || key.character == 127)
         return Result::Editing;
-    const bool atEnd = cursor_ == line_.size();
     insert(key.character < 127 ? static_cast<char>(key.character) : '?');
-    if (!atEnd || !finisher_(line_))
+    return acceptIfFinished();
+}
+
+// Puts a command in the line at the cursor, with a space on either side if needed.
+LineEditor::Result LineEditor::typeCommand(const std::string& command)
+{
+    std::string text = command;
+    if (cursor_ > 0 && !isBlank(line_[cursor_ - 1]))
+        text.insert(0, 1, ' ');
+    if (cursor_ < line_.size() && !isBlank(line_[cursor_]))
+        text += ' ';
+    line_.insert(cursor_, text);
+    cursor_ += text.size();
+    updateCompletion();
+    return acceptIfFinished();
+}
+
+// After typing at the end of the line, accepts it if it does not need Enter.
+LineEditor::Result LineEditor::acceptIfFinished()
+{
+    if (cursor_ != line_.size() || !finisher_(line_))
         return Result::Editing;
     acceptedEarly_ = true;
     return Result::Accepted;

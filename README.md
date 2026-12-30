@@ -1,6 +1,6 @@
 # CCalc
 
-CCalc is a scientific calculator for the Windows console that uses reverse Polish notation (RPN). It is written in C++20 and has no dependencies beyond the standard library and Windows itself. Many of its features come from the [HP-15C](https://en.wikipedia.org/wiki/HP-15C), a classic programmable scientific calculator.
+CCalc is a scientific calculator for the Windows console that uses reverse Polish notation (RPN). It is written in C++20 and has no dependencies beyond the standard library and Windows itself. Many of its features come from the [HP-15C](https://en.wikipedia.org/wiki/HP-15C), a classic programmable scientific calculator, and its financial functions come from the [HP-12C](https://en.wikipedia.org/wiki/HP-12C).
 
 ```
 DEG> 100
@@ -19,6 +19,7 @@ DEG> 3/
 - There are registers to keep values in, statistics with line fitting, and small programs that can make decisions and repeat steps
 - It can solve equations and work out integrals
 - It works with complex numbers, such as the square root of -1
+- It can work out loans, savings, investments, bonds, depreciation and dates
 - Registers and programs are still there the next time you start it
 - Expressions can also be given on the command line, for quick sums and scripts
 
@@ -63,7 +64,7 @@ A command runs as soon as more typing could not change its meaning. `200+` adds 
 - a `-` at the start of a line or after a space, which could be the start of `-5`
 - `2e-` and `2e+`, which could be the start of an exponent
 
-Some commands need one more character, such as the 2 in `fix 2` or the a in `sto a`. They run as soon as you type it, and the space before it can be left out if it is a digit: `fix2`.
+Some commands need one more character, such as the 2 in `fix 2` or the a in `sto a`. They run as soon as you type it, and the space before it can be left out if it is a digit: `fix2`. `sto` and `rcl` wait for Space after f, n, p or r, which could be the start of a [longer name](#loans-and-savings) such as `pv`.
 
 These wait for Enter:
 
@@ -116,7 +117,7 @@ DEG> 5 0/
    1:                      0
 ```
 
-`undo` puts the stack back as it was before the last line, and also the registers, the statistics and complex mode. A command that ran by itself counts as a line. Only one step is remembered, so a second `undo` brings the change back.
+`undo` puts the stack back as it was before the last line, and also the registers, the statistics, complex mode and the financial values. A command that ran by itself counts as a line. Only one step is remembered, so a second `undo` brings the change back.
 
 ## Showing numbers
 
@@ -224,7 +225,183 @@ DEG COMPLEX> 3 40 i torect + topolar
 
 If real numbers have a real answer, that is what you get, so `-8 3 root` is still -2. Otherwise, where there are several answers, you get the principal one: `-8 3 inv ^` is 1 + 1.73i in complex mode.
 
-Some commands need real numbers and give an error for complex ones: `mod`, percentages, factorials, statistics, probability, conversions such as `todeg`, and tests that ask which number is larger. The rounding commands work on each part separately.
+Some commands need real numbers and give an error for complex ones: `mod`, percentages, factorials, statistics, probability, financial functions, conversions such as `todeg`, and tests that ask which number is larger. The rounding commands work on each part separately.
+
+## Financial functions
+
+These work like the keys of the HP-12C. `fix 2` shows money in the usual way.
+
+Signs matter: money you receive is positive, and money you pay out is negative. A loan you take out is positive, because you receive it, and your payments are negative.
+
+### Loans and savings
+
+Five values describe a loan or a savings plan. Enter the ones you know, and CCalc works out another:
+
+| Command | Value |
+| --- | --- |
+| `n` | how many periods there are, usually months |
+| `i%` | the interest rate for each period, as a percentage |
+| `pv` | present value: the amount at the start, such as the loan |
+| `pmt` | the payment in each period |
+| `fv` | future value: the amount at the end |
+
+If you pay monthly, `years` stores a number of years in n as months, and `apr` stores a yearly rate in i% as a monthly one. This is a loan of 250,000 for 30 years at 6% a year. The second `pmt` shows what the payment would be at 7%:
+
+```
+DEG> fix 2
+  (empty)
+DEG> 30 years 6 apr 250000 pv
+  n 360.00  i% 0.50  pv 250000.00  pmt 0.00  fv 0.00
+  (empty)
+DEG> pmt
+  n 360.00  i% 0.50  pv 250000.00  pmt -1498.88  fv 0.00
+   1:               -1498.88   pmt
+DEG> 7 apr pmt
+  n 360.00  i% 0.58  pv 250000.00  pmt -1663.26  fv 0.00
+   2:               -1498.88   pmt
+   1:               -1663.26   pmt
+```
+
+A command such as `pmt` stores the number before it. Straight after another of these commands it works out its own value instead, and also if the stack is empty. So if you have done some other sum in between, type it twice: the first one stores and the second one works it out.
+
+The line above the stack shows all five values, so that you can see if one is left over from an earlier problem. `finclear` sets them all to 0.
+
+Saving 100 a month for 10 years at 5% gives:
+
+```
+DEG> fix 2
+  (empty)
+DEG> 10 years 5 apr -100 pmt fv
+  n 120.00  i% 0.42  pv 0.00  pmt -100.00  fv 15528.23
+   1:               15528.23   fv
+```
+
+Payments come at the end of each period. `beg` moves them to the start, and `end` moves them back.
+
+As on the HP-12C, `n` is rounded up to a whole number, because a smaller last payment is still a payment. The note beside it shows the exact answer. `fv` then tells you how much too much a full last payment would be:
+
+```
+DEG> fix 2
+  (empty)
+DEG> 6 apr 250000 pv -2000 pmt n
+  n 197.00  i% 0.50  pv 250000.00  pmt -2000.00  fv 0.00
+   1:                 197.00   n (rounded up from 196.656)
+DEG> fv
+  n 197.00  i% 0.50  pv 250000.00  pmt -2000.00  fv 687.16
+   2:                 197.00   n (rounded up from 196.656)
+   1:                 687.16   fv
+```
+
+If you enter an n that is not whole, the fraction is a part period before the first whole one, such as the days between getting a loan and the start of the first month. It earns simple interest, or compound interest after `oddcomp`.
+
+`rcl` and `sto` also work with these values: `rcl pv`, `rcl pmt` and `rcl fv`. For n and i% use the longer names, `rcl nper` and `rcl rate`, because `rcl n` and `rcl i` are ordinary registers. In a program that takes its numbers from the stack, use `sto`, which always stores:
+
+```
+DEG> lbl m sto nper drop sto rate drop sto pv drop 0 fv pmt rtn
+  (empty)
+DEG> fix 2 250000 0.5 360 gsb m
+  n 360.00  i% 0.50  pv 250000.00  pmt -1498.88  fv 0.00
+   1:               -1498.88   250000 0.5 360 gsb m
+```
+
+### Interest and principal
+
+`amort` makes a number of payments, and splits them into interest (level 1) and principal (level 2). It also changes pv to what is still owed, and adds the payments to n, so set n to 0 first. This is the first year of the loan above:
+
+```
+DEG> fix 2
+  (empty)
+DEG> 30 years 6 apr 250000 pv pmt
+  n 360.00  i% 0.50  pv 250000.00  pmt -1498.88  fv 0.00
+   1:               -1498.88   pmt
+DEG> 0 n 12 amort
+  n 12.00  i% 0.50  pv 246929.94  pmt -1498.88  fv 0.00
+   3:               -1498.88   pmt
+   2:               -3070.06   12 amort (principal)
+   1:              -14916.50   12 amort (interest)
+```
+
+Another `12 amort` gives the second year. The interest in each payment is rounded to what the display shows, so with `fix 2` it is in whole cents, as lenders do it.
+
+`dayint` gives simple interest for n days at i% a year. It leaves the interest for a 360-day year on level 1 and the principal on level 2, so that `+` gives the total. The interest for a 365-day year is on level 3.
+
+### Investments
+
+For amounts that differ from one period to the next, enter each cash flow in order. `cf0` starts the list with what happens now, and `cfj` adds the next one. If an amount comes several times in a row, enter how many times with `nj`.
+
+This investment costs 80,000 and 500 more in the first year. It then brings in 4,500 a year for three years and 130,000 in the fifth:
+
+```
+DEG> fix 2
+  (empty)
+DEG> -80000 cf0 -500 cfj 4500 cfj 3 nj 130000 cfj
+  cash flow 3: 130000.00
+  (empty)
+DEG> 10 i% npv
+  n 0.00  i% 10.00  pv 10438.71  pmt 0.00  fv 0.00
+   1:               10438.71   npv
+DEG> irr
+  n 0.00  i% 12.86  pv 10438.71  pmt 0.00  fv 0.00
+   2:               10438.71   npv
+   1:                  12.86   irr
+```
+
+`npv`, the net present value, is what all of it is worth now if money earns 10% elsewhere. `irr`, the internal rate of return, is the rate that would make that 0. If other rates would too, the note beside it lists them.
+
+`mem` lists the cash flows. To change one, press Up to get the line back.
+
+### Bonds
+
+`price` and `ytm` are for bonds that pay interest twice a year and 100 at the end. Store the yearly interest rate of the bond, its coupon, with `pmt`. Then enter the date you buy it and the date it ends. `price` needs the yield you want in i%, and `ytm`, the yield to maturity, needs the price in pv:
+
+```
+DEG> fix 2 mdy
+  (empty)
+DEG> 8.25 i% 6.75 pmt
+  n 0.00  i% 8.25  pv 0.00  pmt 6.75  fv 0.00
+  (empty)
+DEG> 4.282004 6.042018 price
+  n 0.00  i% 8.25  pv 87.62  pmt 6.75  fv 0.00
+   2:                   2.69   4.282004 6.042018 price (interest due)
+   1:                  87.62   4.282004 6.042018 price
+```
+
+The buyer also pays the interest since the last coupon, on level 2. `+` gives the total.
+
+### Depreciation
+
+Store the cost with `pv`, the value at the end with `fv` and the life in years with `n`. Then enter the year you want, and `sl` for straight line, `soyd` for sum of the years' digits or `db` for declining balance. For `db`, also store the factor with `i%`, such as 200 for double declining balance:
+
+```
+DEG> fix 2
+  (empty)
+DEG> 10000 pv 500 fv 5 n 200 i%
+  n 5.00  i% 200.00  pv 10000.00  pmt 0.00  fv 500.00
+  (empty)
+DEG> 1 db
+   2:                5500.00   1 db (still to come)
+   1:                4000.00   1 db
+```
+
+Level 1 is the depreciation in that year, and level 2 is what is left for the years after it. `db` stops when it reaches the value at the end.
+
+### Dates
+
+A date is typed as one number. With the day first, 7 April 2004 is `7.042004`, and with the month first it is `4.072004`. CCalc starts with the order that Windows uses for your region. `dmy` puts the day first and `mdy` the month.
+
+`date` adds a number of days to a date, and `days` counts the days between two dates:
+
+```
+DEG> dmy
+  (empty)
+DEG> 14.052004 120 date
+   1:              11.092004   14.052004 120 date (Saturday 11 Sep 2004)
+DEG> clear 25.122026 1.012027 days
+   2:                      6   25.122026 1.012027 days (30-day months)
+   1:                      7   25.122026 1.012027 days (25 Dec 2026 to 1 Jan 2027)
+```
+
+Level 2 is the count if every month had 30 days, which some interest calculations use. Dates can be from 15 October 1582 to the end of 9999. In a script or a program, put `dmy` or `mdy` first, so that it works the same on every PC.
 
 ## Programs
 
@@ -349,7 +526,7 @@ Use `rad` for integrals of `sin`, `cos` and so on. In degrees, the answers are n
 
 ## Between sessions
 
-CCalc saves the registers and programs whenever they change, and brings them back the next time you start it. You can close the window at any time without losing them. The stack, the statistics, complex mode, and the angle and display settings start afresh.
+CCalc saves the registers and programs whenever they change, and brings them back the next time you start it. You can close the window at any time without losing them. The stack, the statistics, complex mode, the financial values, and the angle and display settings start afresh.
 
 They are in a small text file, `%LOCALAPPDATA%\CCalc\memory.txt`. Nothing in it leaves your PC. To forget everything, close CCalc and delete the file. To keep the file somewhere else, set the environment variable `CCALC_MEMORY` to its full path.
 
@@ -370,13 +547,15 @@ Give CCalc an expression and it prints the result and exits:
 1
 > CCalc fix 2 1000 1.05 10 pow *
 1628.89
+> CCalc fix 2 30 years 6 apr 250000 pv pmt
+-1498.88
 > CCalc lbl a sq 2 - rtn 1 2 solve a
 1.4142135623731
 ```
 
 If several values are left on the stack, each is printed on its own line with level 1 last. Errors go to standard error and the exit code is 1; otherwise it is 0. `CCalc --help` prints the list of commands.
 
-Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators. In all of them, `re<>im` and any test that contains `<`, `>` or `!` need quotes.
+Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators. In all of them, `re<>im` and any test that contains `<`, `>` or `!` need quotes. In a batch file, `%` has to be typed twice, or you can use `rate` in place of `i%`.
 
 Input can also be redirected from a file or another program. Each line then runs as if you had pressed Enter after it, without colours or completion.
 
@@ -398,6 +577,7 @@ Where a name is followed by *n*, type a digit. For *r* (a register) and *p* (a p
 | `/` | y ÷ x |
 | `%` | x percent of y |
 | `delta%`, `d%` | percent change from y to x |
+| `total%`, `t%` | what percentage x is of y |
 | `mod` | remainder of y ÷ x, with the sign of x |
 | `chs`, `neg` | x with its sign changed |
 | `inv` | 1 ÷ x |
@@ -528,6 +708,54 @@ With pairs of values, `mean` and `sdev` give the answer for x on level 1 and for
 | `rand` | a random number from 0 up to, but not including, 1 |
 | `seed` | restart `rand` from x, to get the same numbers again |
 
+### Loans and savings
+
+`n`, `i%`, `pv`, `pmt` and `fv` [store x or work out their value](#loans-and-savings).
+
+| Command | What it does |
+| --- | --- |
+| `n`, `nper` | the number of periods |
+| `i%`, `rate` | the interest rate for each period |
+| `pv` | the present value |
+| `pmt` | the payment in each period |
+| `fv` | the future value |
+| `finclear` | set these to 0 and remove the cash flows |
+| `years` | store x years in n as months |
+| `apr` | store x percent a year in i% as a monthly rate |
+| `beg`, `end` | pay at the start or the end of each period |
+| `amort` | make x payments: their interest (level 1) and principal (level 2) |
+| `dayint` | simple interest for n days: a 360-day year (level 1), the principal (level 2) and a 365-day year (level 3) |
+| `oddsimp`, `oddcomp` | simple or compound interest for a part period |
+
+### Cash flows
+
+| Command | What it does |
+| --- | --- |
+| `cf0` | start a new list with x, the cash flow now |
+| `cfj` | add x, the next cash flow |
+| `nj` | the last one comes x times in a row |
+| `npv` | net present value at i%, also stored in pv |
+| `irr` | internal rate of return, also stored in i% |
+
+### Bonds and depreciation
+
+| Command | Result |
+| --- | --- |
+| `price` | price of a bond bought on date y that ends on date x (level 1) and the interest due (level 2) |
+| `ytm` | its yield to maturity |
+| `sl` | straight-line depreciation in year x (level 1) and what is still to come (level 2) |
+| `soyd` | the same for sum of the years' digits |
+| `db` | the same for declining balance |
+
+### Dates
+
+| Command | Result |
+| --- | --- |
+| `date` | the date x days after the date y |
+| `days` | days from the date y to the date x (level 1), and the same with 30-day months (level 2) |
+| `dmy` | type dates as dd.mmyyyy |
+| `mdy` | type dates as mm.ddyyyy |
+
 ### Programs
 
 | Command | What it does |
@@ -561,7 +789,7 @@ These only work alone on a line.
 
 | Command | What it does |
 | --- | --- |
-| `mem` | show the registers, statistics and programs |
+| `mem` | show the registers, statistics, programs and financial values |
 | `help`, `?` | list the commands |
 | `quit`, `exit` | leave the calculator |
 
@@ -578,6 +806,20 @@ Programs can run each other up to 100 levels deep instead of 7. A line in CCalc 
 Complex numbers follow the HP-15C, including radians for `sin` and the choice of answer where there are several. But CCalc always shows both parts, `chs` changes the sign of both, and a register holds the whole number. Where the HP-15C would ignore the imaginary part, CCalc gives an error.
 
 It does not have matrices, flags or indirect addressing. The HP-15C keeps everything when you switch it off, but CCalc keeps only the registers and programs.
+
+## Compared with the HP-12C
+
+The financial functions use the HP-12C's formulas, and give the same answers as the worked examples in the chapters of its user's guide that describe them. These things are different:
+
+- `i` makes a complex number, so interest is `i%`. The key marked INT is `dayint`, because `int` is the whole part of a number. The keys marked 12x and 12÷ are `years` and `apr`.
+- A number that you store is taken off the stack.
+- The financial values and cash flows are cleared when you leave CCalc.
+- Cash flows have a list of their own, as long as you like, and do not use the registers or n. There is no way to change one in the middle.
+- If several interest rates fit, `irr` and `i%` give the lowest one that is not negative and list the others. The HP-12C may ask you for a guess.
+- Bonds can end on any day of the month. If a coupon would fall on a day that does not exist, such as 31 February, it is paid on the last day of that month.
+- `date` gives an ordinary number, and shows the day of the week in the note beside it.
+
+It does not have the weighted mean.
 
 ## Building
 
@@ -598,6 +840,7 @@ The x64 Release build also signs the program when the author's signing script is
 | File | Contents |
 | --- | --- |
 | `Calculator.h`, `Calculator.cpp` | the calculator: the stack, the command table and the rules for reading a line |
+| `Finance.h`, `Finance.cpp` | interest, cash flows, bonds, depreciation and dates |
 | `LineEditor.h`, `LineEditor.cpp` | console input: keys, colours, completion and history |
 | `MemoryFile.h`, `MemoryFile.cpp` | the file that keeps registers and programs between sessions |
 | `Numerics.h`, `Numerics.cpp` | finding roots and integrals |

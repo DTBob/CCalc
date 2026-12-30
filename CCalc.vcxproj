@@ -151,6 +151,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Calculator.cpp" />
+    <ClCompile Include="Finance.cpp" />
     <ClCompile Include="LineEditor.cpp" />
     <ClCompile Include="MemoryFile.cpp" />
     <ClCompile Include="main.cpp" />
@@ -158,6 +159,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Calculator.h" />
+    <ClInclude Include="Finance.h" />
     <ClInclude Include="LineEditor.h" />
     <ClInclude Include="MemoryFile.h" />
     <ClInclude Include="Numerics.h" />

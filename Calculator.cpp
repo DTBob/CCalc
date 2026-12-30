@@ -46,6 +46,40 @@ namespace
     // The name of a register, from its place in the array of them.
     char registerName(std::size_t index) { return static_cast<char>(index < 10 ? '0' + index : 'a' + (index - 10)); }
 
+    // The values that n, i%, pv, pmt and fv store or work out.
+    struct FinancialValue
+    {
+        std::string_view name;
+        std::string_view longName;  // for sto and rcl, where n is an ordinary register
+        double Loan::* value;
+        Answer (*solve)(const Loan&);
+    };
+    constexpr FinancialValue FinancialValues[] = {
+        { "n", "nper", &Loan::n, solvePeriods },
+        { "i%", "rate", &Loan::i, solveInterest },
+        { "pv", "pv", &Loan::pv, solvePresentValue },
+        { "pmt", "pmt", &Loan::pmt, solvePayment },
+        { "fv", "fv", &Loan::fv, solveFutureValue },
+    };
+
+    // As the argument of a command, they are A, B and so on. Typed letters are never capitals.
+    const FinancialValue* financialValue(char argument)
+    {
+        const std::size_t index = argument - 'A';
+        return argument >= 'A' && index < std::size(FinancialValues) ? &FinancialValues[index] : nullptr;
+    }
+
+    std::string argumentName(char argument)
+    {
+        const FinancialValue* const financial = financialValue(argument);
+        return financial ? std::string(financial->longName) : std::string(1, argument);
+    }
+
+    bool isStartOfLongName(std::string_view word)
+    {
+        return std::ranges::any_of(FinancialValues, [&](const FinancialValue& financial) { return financial.longName.starts_with(word); });
+    }
+
     // To 15 significant digits, which is as many as a double can be relied on for.
     std::string formatNumber(double value)
     {
@@ -482,6 +516,11 @@ struct Calculator::Command
         std::size_t arity;
         void (*run)(Calculator&);
     };
+    struct Report  // gives one or more results, each with its own note
+    {
+        std::size_t arity;
+        void (*run)(Calculator&, const std::string& origin);
+    };
     struct ArgumentAction
     {
         Argument argument;
@@ -504,7 +543,7 @@ struct Calculator::Command
     std::string_view name;
     std::string_view alias;
     std::string_view help;
-    std::variant<double, Unary, Binary, Dependent, ComplexUnary, ComplexBinary, Trigonometric, EachPart, ComplexEntry, Conversion, Action, ArgumentAction, ProgramStart, ProgramEnd, Jump, Call, Pause, Test> operation;  // a double is a constant
+    std::variant<double, Unary, Binary, Dependent, ComplexUnary, ComplexBinary, Trigonometric, EachPart, ComplexEntry, Conversion, Action, Report, ArgumentAction, ProgramStart, ProgramEnd, Jump, Call, Pause, Test> operation;  // a double is a constant
 
     template <typename Kind>
     bool is() const { return std::holds_alternative<Kind>(operation); }
@@ -513,6 +552,8 @@ struct Calculator::Command
     {
         if (const auto* action = std::get_if<Action>(&operation))
             return action->arity;
+        if (const auto* report = std::get_if<Report>(&operation))
+            return report->arity;
         if (const auto* entry = std::get_if<ComplexEntry>(&operation))
             return entry->arity;
         if (const auto* action = std::get_if<ArgumentAction>(&operation))
@@ -568,6 +609,7 @@ std::span<const Calculator::Command> Calculator::commands()
     using ComplexEntry = Command::ComplexEntry;
     using Action = Command::Action;
     using Conversion = Command::Conversion;
+    using Report = Command::Report;
     using WithArgument = Command::ArgumentAction;
     using Test = Command::Test;
     using enum Command::Argument;
@@ -579,6 +621,7 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Arithmetic", "/", "", "y / x", ComplexBinary{ [](auto y, auto x) { return divide(y, x); } } },
         { "Arithmetic", "%", "", "x percent of y", [](double y, double x) { return y * x / 100.0; } },
         { "Arithmetic", "delta%", "d%", "percent change, y to x", [](double y, double x) { return divide(x - y, y) * 100.0; } },
+        { "Arithmetic", "total%", "t%", "x as a percent of y", [](double y, double x) { return divide(x, y) * 100.0; } },
         { "Arithmetic", "mod", "", "remainder of y / x", [](double y, double x) { return modulo(y, x); } },
         { "Arithmetic", "chs", "neg", "change sign", ComplexUnary{ [](auto x) { return -x; } } },
         { "Arithmetic", "inv", "", "1 / x", ComplexUnary{ [](auto x) { return divide(decltype(x)(1.0), x); } } },
@@ -644,7 +687,13 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Stack", "roll", "", "level 1 to the far end", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.end() - 1, c.state_.stack.end()); } } },
         { "Stack", "unroll", "", "the far end to level 1", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.begin() + 1, c.state_.stack.end()); } } },
         { "Stack", "clear", "clr", "empty the stack", Action{ 0, [](Calculator& c) { c.state_.stack.clear(); } } },
-        { "Stack", "undo", "", "undo the last line", Action{ 0, [](Calculator& c) { c.state_ = c.undo_; c.reportWaiting_ = true; } } },
+        { "Stack", "undo", "", "undo the last line", Action{ 0, [](Calculator& c)
+        {
+            c.reportLoan_ = c.state_.loan != c.undo_.loan;
+            c.reportCashFlow_ = c.state_.cashFlows != c.undo_.cashFlows;
+            c.reportWaiting_ = true;
+            c.state_ = c.undo_;
+        } } },
 
         { "Display", "fix", "", "n decimal places", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Fixed, n - '0' }; } } },
         { "Display", "sci", "", "scientific, n decimal places", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Scientific, n - '0' }; } } },
@@ -652,11 +701,11 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Display", "std", "all", "as many digits as needed", Action{ 0, [](Calculator& c) { c.display_ = {}; } } },
 
         { "Registers", "sto", "", "store x in r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.state_.stack.back().value); } } },
-        { "Registers", "rcl", "", "recall r", WithArgument{ Register, 0, [](Calculator& c, char r, const std::string& origin) { c.push(c.storage(r), origin); } } },
-        { "Registers", "sto+", "", "add x to r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.storage(r) + c.state_.stack.back().value); } } },
-        { "Registers", "sto-", "", "subtract x from r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.storage(r) - c.state_.stack.back().value); } } },
-        { "Registers", "sto*", "", "multiply r by x", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.storage(r) * c.state_.stack.back().value); } } },
-        { "Registers", "sto/", "", "divide r by x", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, divide(c.storage(r), c.state_.stack.back().value)); } } },
+        { "Registers", "rcl", "", "recall r", WithArgument{ Register, 0, [](Calculator& c, char r, const std::string& origin) { c.push(c.recall(r), origin); } } },
+        { "Registers", "sto+", "", "add x to r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.recall(r) + c.state_.stack.back().value); } } },
+        { "Registers", "sto-", "", "subtract x from r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.recall(r) - c.state_.stack.back().value); } } },
+        { "Registers", "sto*", "", "multiply r by x", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.recall(r) * c.state_.stack.back().value); } } },
+        { "Registers", "sto/", "", "divide r by x", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, divide(c.recall(r), c.state_.stack.back().value)); } } },
         { "Registers", "regclear", "", "set all registers to 0", Action{ 0, [](Calculator& c) { c.state_.registers = {}; } } },
 
         { "Statistics", "sum+", "", "add the pair y, x", Action{ 2, [](Calculator& c) { c.addPoint(true); } } },
@@ -674,6 +723,38 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Probability", "perm", "", "the same, if order matters", [](double y, double x) { return permutations(y, x); } },
         { "Probability", "rand", "", "random, from 0 up to 1", Action{ 0, [](Calculator& c) { c.push(static_cast<double>(c.random_() >> 11) * 0x1p-53, "rand"); } } },
         { "Probability", "seed", "", "restart rand from x", Action{ 1, [](Calculator& c) { c.random_.seed(std::bit_cast<std::uint64_t>(c.popReal())); } } },
+
+        { "Loans and savings", "n", "nper", "number of payments", Action{ 0, [](Calculator& c) { c.storeOrSolve(0); } } },
+        { "Loans and savings", "i%", "rate", "interest % per period", Action{ 0, [](Calculator& c) { c.storeOrSolve(1); } } },
+        { "Loans and savings", "pv", "", "present value, or loan", Action{ 0, [](Calculator& c) { c.storeOrSolve(2); } } },
+        { "Loans and savings", "pmt", "", "each payment", Action{ 0, [](Calculator& c) { c.storeOrSolve(3); } } },
+        { "Loans and savings", "fv", "", "future value", Action{ 0, [](Calculator& c) { c.storeOrSolve(4); } } },
+        { "Loans and savings", "finclear", "", "clear all of these", Action{ 0, [](Calculator& c) { c.clearFinancial(); } } },
+        { "Loans and savings", "years", "", "store x years as months", Action{ 1, [](Calculator& c) { c.storeFinancial(&Loan::n, [](double x) { return x * 12.0; }); } } },
+        { "Loans and savings", "apr", "", "store x% a year / 12", Action{ 1, [](Calculator& c) { c.storeFinancial(&Loan::i, [](double x) { return x / 12.0; }); } } },
+        { "Loans and savings", "beg", "", "pay as each period starts", Action{ 0, [](Calculator& c) { c.setPayAtStart(true); } } },
+        { "Loans and savings", "end", "", "pay as each period ends", Action{ 0, [](Calculator& c) { c.setPayAtStart(false); } } },
+        { "Loans and savings", "amort", "", "split up x payments", Report{ 1, [](Calculator& c, const std::string& origin) { c.amortize(origin); } } },
+        { "Loans and savings", "dayint", "", "simple interest, n days", Report{ 0, [](Calculator& c, const std::string& origin) { c.pushSimpleInterest(origin); } } },
+        { "Loans and savings", "oddsimp", "", "simple for a part period", Action{ 0, [](Calculator& c) { c.setCompoundOddPeriod(false); } } },
+        { "Loans and savings", "oddcomp", "", "compound for a part period", Action{ 0, [](Calculator& c) { c.setCompoundOddPeriod(true); } } },
+
+        { "Cash flows", "cf0", "", "start a list with x", Action{ 1, [](Calculator& c) { c.addCashFlow(true); } } },
+        { "Cash flows", "cfj", "", "add the next one", Action{ 1, [](Calculator& c) { c.addCashFlow(false); } } },
+        { "Cash flows", "nj", "", "it comes x times in a row", Action{ 1, [](Calculator& c) { c.repeatCashFlow(); } } },
+        { "Cash flows", "npv", "", "net present value at i%", Report{ 0, [](Calculator& c, const std::string& origin) { c.pushNetPresentValue(origin); } } },
+        { "Cash flows", "irr", "", "i% that makes npv 0", Report{ 0, [](Calculator& c, const std::string& origin) { c.pushInternalRate(origin); } } },
+
+        { "Bonds and depreciation", "price", "", "of a bond, date y to x", Report{ 2, [](Calculator& c, const std::string& origin) { c.pushBondPrice(origin); } } },
+        { "Bonds and depreciation", "ytm", "", "yield of a bond, y to x", Report{ 2, [](Calculator& c, const std::string& origin) { c.pushBondYield(origin); } } },
+        { "Bonds and depreciation", "sl", "", "straight line, year x", Report{ 1, [](Calculator& c, const std::string& origin) { c.pushDepreciation(straightLine, origin); } } },
+        { "Bonds and depreciation", "soyd", "", "sum of the years, year x", Report{ 1, [](Calculator& c, const std::string& origin) { c.pushDepreciation(sumOfYears, origin); } } },
+        { "Bonds and depreciation", "db", "", "declining balance, year x", Report{ 1, [](Calculator& c, const std::string& origin) { c.pushDepreciation(decliningBalance, origin); } } },
+
+        { "Dates", "date", "", "x days after the date y", Report{ 2, [](Calculator& c, const std::string& origin) { c.pushDate(origin); } } },
+        { "Dates", "days", "", "from the date y to x", Report{ 2, [](Calculator& c, const std::string& origin) { c.pushDays(origin); } } },
+        { "Dates", "dmy", "", "type dates as dd.mmyyyy", Action{ 0, [](Calculator& c) { c.dayFirst_ = true; } } },
+        { "Dates", "mdy", "", "type dates as mm.ddyyyy", Action{ 0, [](Calculator& c) { c.dayFirst_ = false; } } },
 
         { "Programs", "lbl", "", "start of program p", Command::ProgramStart{} },
         { "Programs", "rtn", "", "end of the program", Command::ProgramEnd{} },
@@ -843,6 +924,18 @@ void Calculator::readArgument(std::string_view line, Token& token)
         ++end;
 
     const Command::Argument kind = token.command->argument();
+    const std::string_view word = line.substr(begin, end - begin);
+    if (kind == Command::Argument::Register)
+    {
+        const auto named = std::ranges::find(FinancialValues, word, &FinancialValue::longName);
+        if (named != std::end(FinancialValues))
+        {
+            token.argument = static_cast<char>('A' + (named - FinancialValues));
+            token.length = end - token.begin;
+            return;
+        }
+    }
+
     const bool letterAllowed = kind != Command::Argument::Digit;
     if (end - begin == 1 && (isDigit(at(begin)) || (letterAllowed && isLetter(at(begin)))))
     {
@@ -858,7 +951,8 @@ void Calculator::readArgument(std::string_view line, Token& token)
         token.error = std::format("{} needs one digit or letter after it, such as {} a", name, name);
 
     const bool atEnd = begin == line.size();
-    token.kind = atEnd ? Token::Kind::Unfinished : Token::Kind::Invalid;
+    const bool startsLongName = kind == Command::Argument::Register && end == line.size() && isStartOfLongName(word);
+    token.kind = atEnd || startsLongName ? Token::Kind::Unfinished : Token::Kind::Invalid;
     if (!atEnd)
         token.length = std::max(end, begin + 1) - token.begin;
 }
@@ -937,6 +1031,8 @@ bool Calculator::readyToRun(std::string_view line)
         return false;
     if (last.begin + last.length < line.size())
         return true;  // followed by a space
+    if (last.command->argument() == Command::Argument::Register && isStartOfLongName({ &last.argument, 1 }))
+        return false;  // "sto p" could become "sto pv"
 
     const std::string_view name = line.substr(last.begin);
     if (isLetter(name.front()))
@@ -984,6 +1080,8 @@ void Calculator::evaluate(std::string_view line)
     };
 
     reportWaiting_ = false;
+    reportLoan_ = false;
+    reportCashFlow_ = false;
     steps_ = 0;
     deadline_ = std::chrono::steady_clock::now() + MaxTime;
     try
@@ -1037,13 +1135,18 @@ bool Calculator::run(const Token& token)
     const Command& command = *token.command;
     const auto name = [&]
     {
-        return token.argument ? std::format("{} {}", command.name, token.argument) : std::string(command.name);
+        return token.argument ? std::format("{} {}", command.name, argumentName(token.argument)) : std::string(command.name);
     };
 
     std::vector<Entry>& stack = state_.stack;
     const std::size_t needed = command.arity(state_.complexMode);
     if (stack.size() < needed)
-        throw CalcError(std::format("{}: needs {} value{} on the stack", name(), needed, needed == 1 ? "" : "s"));
+    {
+        const bool perhapsInterest = command.name == "i";  // as it is on the HP-12C
+        throw CalcError(std::format("{}: needs {} value{} on the stack{}", name(), needed, needed == 1 ? "" : "s", perhapsInterest ? " (for the interest rate, type i%)" : ""));
+    }
+    if (needed > 0)
+        state_.solveNext = false;
 
     // The operands and the command, in the order they would be typed. Not needed
     // inside a program, where nobody sees them.
@@ -1081,6 +1184,12 @@ bool Calculator::run(const Token& token)
         else if (const auto* action = std::get_if<Command::Action>(&command.operation))
         {
             action->run(*this);
+        }
+        else if (const auto* report = std::get_if<Command::Report>(&command.operation))
+        {
+            const Number x = needed > 0 ? stack.back().value : state_.lastX;
+            report->run(*this, origin);
+            state_.lastX = x;
         }
         else if (const auto* withArgument = std::get_if<Command::ArgumentAction>(&command.operation))
         {
@@ -1182,6 +1291,7 @@ void Calculator::push(Number value, std::string origin)
         throw ProgramError(std::format("stopped, because the program has put {} values on the stack", MaxStack));
     if (value.imag() != 0.0)
         state_.complexMode = true;
+    state_.solveNext = false;
     // Adding 0 turns -0 into 0.
     state_.stack.push_back({ { value.real() + 0.0, value.imag() + 0.0 }, std::move(origin) });
 }
@@ -1231,10 +1341,22 @@ Calculator::Number& Calculator::storage(char name)
     return state_.registers[isDigit(name) ? name - '0' : name - 'a' + 10];
 }
 
+Calculator::Number Calculator::recall(char name)
+{
+    const FinancialValue* const financial = financialValue(name);
+    return financial ? Number(state_.loan.*financial->value) : storage(name);
+}
+
 void Calculator::store(char name, Number value)
 {
     if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
         throw CalcError("result is infinite or too large");
+    if (const FinancialValue* const financial = financialValue(name))
+    {
+        state_.loan.*financial->value = requireReal(value);
+        reportLoan_ = true;
+        return;
+    }
     storage(name) = value;
 }
 
@@ -1263,7 +1385,7 @@ int Calculator::compareWithY() const
 // and the size of the step, where 00 means 1. So 10 counts down to 0 in steps of 1.
 bool Calculator::count(char name, int direction)
 {
-    const double value = requireReal(storage(name));
+    const double value = requireReal(recall(name));
     const double control = std::floor(scaledFraction(std::fabs(value), 100000.0));  // xxxyy
     const double end = std::floor(control / 100.0);
     const double size = control - end * 100.0;
@@ -1372,6 +1494,209 @@ double Calculator::correlation() const
     if (s.xx == 0.0 || s.yy == 0.0)
         throw CalcError(std::format("all the {} values are the same", s.xx == 0.0 ? "x" : "y"));
     return std::clamp(s.xy / (std::sqrt(s.xx) * std::sqrt(s.yy)), -1.0, 1.0);
+}
+
+// What n, i%, pv, pmt and fv do. As on the HP-12C, such a command stores the number
+// before it. Straight after another of them it works out its value instead, and also if
+// there is no number to store.
+void Calculator::storeOrSolve(std::size_t index)
+{
+    const FinancialValue& financial = FinancialValues[index];
+    if (!state_.solveNext && !state_.stack.empty())
+    {
+        storeFinancial(financial.value, [](double x) { return x; });
+        return;
+    }
+    const Answer answer = financial.solve(state_.loan);
+    push(answer.value, answer.note.empty() ? std::string(financial.name) : std::format("{} ({})", financial.name, answer.note));
+    state_.loan.*financial.value = answer.value;
+    state_.solveNext = true;
+    reportLoan_ = true;
+}
+
+void Calculator::storeFinancial(double Loan::* value, double (*convert)(double x))
+{
+    const double x = popReal();
+    const double converted = convert(x);
+    if (!std::isfinite(converted))
+        throw CalcError("result is infinite or too large");
+    state_.loan.*value = converted;
+    state_.lastX = x;
+    state_.solveNext = true;
+    reportLoan_ = true;
+}
+
+void Calculator::setPayAtStart(bool payAtStart)
+{
+    state_.loan.payAtStart = payAtStart;
+    reportLoan_ = true;
+}
+
+void Calculator::setCompoundOddPeriod(bool compound)
+{
+    state_.loan.compoundOddPeriod = compound;
+    reportLoan_ = true;
+}
+
+// Keeps the settings, as the HP-12C does.
+void Calculator::clearFinancial()
+{
+    for (const FinancialValue& financial : FinancialValues)
+        state_.loan.*financial.value = 0.0;
+    state_.cashFlows.clear();
+    state_.solveNext = false;
+    reportLoan_ = true;
+}
+
+// Makes x payments. As lenders do, it rounds the interest in each of them, to what the
+// display setting shows.
+void Calculator::amortize(const std::string& origin)
+{
+    const double count = popReal();
+    if (count < 1.0 || count != std::floor(count))
+        throw CalcError("needs a whole number of payments");
+    Loan loan = state_.loan;
+    if (loan.pmt == 0.0)
+        throw CalcError("needs pmt, the payment");
+    if (loan.pv * loan.pmt > 0.0)
+        throw CalcError("pv and pmt cannot have the same sign (money paid out is negative)");
+
+    // Adding up amounts in whole cents can leave a tiny error, which this takes out.
+    const auto tidy = [&](double amount) { return display_.mode == Display::Mode::Fixed ? roundToDisplay(amount) : amount; };
+    const bool tidyLoan = tidy(loan.pv) == loan.pv;
+
+    double interest = 0.0;
+    double principal = 0.0;
+    for (double payment = 0.0; payment < count; ++payment)
+    {
+        countStep();
+        const bool noInterestYet = loan.payAtStart && loan.n == 0.0;
+        const double part = noInterestYet ? 0.0 : std::copysign(roundToDisplay(loan.pv * loan.i / 100.0), loan.pmt);
+        const double rest = roundToDisplay(loan.pmt - part);
+        interest += part;
+        principal += rest;
+        loan.pv = tidyLoan ? tidy(loan.pv + rest) : loan.pv + rest;
+        ++loan.n;
+    }
+    push(tidy(principal), origin + " (principal)");
+    push(tidy(interest), origin + " (interest)");
+    state_.loan = loan;
+    reportLoan_ = true;
+}
+
+// The principal is between the results, so that + gives the total, as on the HP-12C.
+void Calculator::pushSimpleInterest(const std::string& origin)
+{
+    const Loan& loan = state_.loan;
+    const double perYear = -loan.pv * loan.i / 100.0 * loan.n;
+    push(perYear / 365.0, origin + " (365-day year)");
+    push(-loan.pv, origin + " (principal)");
+    push(perYear / 360.0, origin + " (360-day year)");
+}
+
+void Calculator::addCashFlow(bool first)
+{
+    const double amount = popReal();
+    if (first)
+        state_.cashFlows.clear();
+    else if (state_.cashFlows.empty())
+        state_.cashFlows.push_back({});  // nothing is paid now
+    state_.cashFlows.push_back({ amount });
+    state_.lastX = amount;
+    reportCashFlow_ = true;
+}
+
+void Calculator::repeatCashFlow()
+{
+    const double times = popReal();
+    if (state_.cashFlows.empty())
+        throw CalcError("needs a cash flow first, from cf0 or cfj");
+    if (times < 1.0 || times != std::floor(times))
+        throw CalcError("needs a whole number of times");
+    state_.cashFlows.back().times = times;
+    state_.lastX = times;
+    reportCashFlow_ = true;
+}
+
+void Calculator::pushNetPresentValue(const std::string& origin)
+{
+    const double value = netPresentValue(state_.cashFlows, state_.loan.i);
+    push(value, origin);
+    state_.loan.pv = value;
+    reportLoan_ = true;
+}
+
+void Calculator::pushInternalRate(const std::string& origin)
+{
+    const Answer rate = internalRateOfReturn(state_.cashFlows);
+    push(rate.value, rate.note.empty() ? origin : std::format("{} ({})", origin, rate.note));
+    state_.loan.i = rate.value;
+    reportLoan_ = true;
+}
+
+void Calculator::pushBondPrice(const std::string& origin)
+{
+    const Date matures = readDate(popReal(), dayFirst_);
+    const Date bought = readDate(popReal(), dayFirst_);
+    const BondPrice bond = bondPrice(bought, matures, state_.loan.pmt, state_.loan.i);
+    push(bond.accrued, origin + " (interest due)");
+    push(bond.price, origin);
+    state_.loan.pv = bond.price;
+    reportLoan_ = true;
+}
+
+void Calculator::pushBondYield(const std::string& origin)
+{
+    const Date matures = readDate(popReal(), dayFirst_);
+    const Date bought = readDate(popReal(), dayFirst_);
+    const double yield = bondYield(bought, matures, state_.loan.pmt, state_.loan.pv);
+    push(yield, origin);
+    state_.loan.i = yield;
+    reportLoan_ = true;
+}
+
+void Calculator::pushDepreciation(Depreciation (*method)(const Loan&, double), const std::string& origin)
+{
+    const Depreciation result = method(state_.loan, popReal());
+    push(result.remaining, origin + " (still to come)");
+    push(result.amount, origin);
+}
+
+void Calculator::pushDate(const std::string& origin)
+{
+    const double days = popReal();
+    const Date date = addDays(readDate(popReal(), dayFirst_), days);
+    push(dateAsNumber(date, dayFirst_), std::format("{} ({} {})", origin, dayOfWeek(date), dateAsText(date)));
+}
+
+void Calculator::pushDays(const std::string& origin)
+{
+    const Date to = readDate(popReal(), dayFirst_);
+    const Date from = readDate(popReal(), dayFirst_);
+    push(daysBetween30(from, to), origin + " (30-day months)");
+    push(daysBetween(from, to), std::format("{} ({} to {})", origin, dateAsText(from), dateAsText(to)));
+}
+
+std::string Calculator::financialReport() const
+{
+    std::string text;
+    if (reportCashFlow_ && !state_.cashFlows.empty())
+        text += std::format("  cash flow {}\n", formatCashFlow(state_.cashFlows.size() - 1));
+    if (reportLoan_)
+    {
+        for (const FinancialValue& financial : FinancialValues)
+            text += std::format("  {} {}", financial.name, format(state_.loan.*financial.value));
+        text += state_.loan.payAtStart ? "  beg\n" : "\n";
+    }
+    return text;
+}
+
+// Such as 3: 10000, 5 times.
+std::string Calculator::formatCashFlow(std::size_t index) const
+{
+    const CashFlow& flow = state_.cashFlows[index];
+    const std::string times = flow.times == 1.0 ? "" : std::format(", {} times", formatNumber(flow.times));
+    return std::format("{}: {}{}", index, format(flow.amount), times);
 }
 
 std::shared_ptr<const Calculator::Program> Calculator::program(char name) const
@@ -1515,6 +1840,7 @@ double Calculator::valueOfProgram(char name, double x)
     };
 
     const Restore restore{ *this, std::exchange(state_.stack, std::vector<Entry>(4, Entry{ x, {} })), state_.lastX, state_.complexMode };
+    state_.solveNext = false;
     std::vector<Frame> frames{ { program(name), name } };
     runFrames(frames);
     if (!frames.empty())
@@ -1699,6 +2025,21 @@ std::string Calculator::memoryList() const
             line("sum xy", format(products));
         }
     }
+
+    if (state_.loan != Loan{})
+    {
+        text += "Loans and savings\n";
+        for (const FinancialValue& financial : FinancialValues)
+            text += std::format("{:>5}: {:>21}\n", financial.name, format(state_.loan.*financial.value));
+        if (state_.loan.payAtStart)
+            text += "  payments at the start of each period (beg)\n";
+        if (state_.loan.compoundOddPeriod)
+            text += "  compound interest for a part period (oddcomp)\n";
+    }
+    if (!state_.cashFlows.empty())
+        text += "Cash flows\n";
+    for (std::size_t i = 0; i < state_.cashFlows.size(); ++i)
+        text += std::format("  {}\n", formatCashFlow(i));
 
     if (!programs_.empty())
         text += "Programs\n";

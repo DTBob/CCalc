@@ -30,6 +30,9 @@
     <ClCompile Include="Numerics.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Finance.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Calculator.h">
@@ -42,6 +45,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Numerics.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Finance.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

@@ -11,6 +11,10 @@
 #include <string_view>
 #include <vector>
 
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 namespace
 {
     constexpr std::size_t MaxLevelsShown = 10;
@@ -189,6 +193,10 @@ namespace
             "  lbl t 0 lbl b r/s + gto b rtn   gsb t   5 r/s   7 r/s\n"
             "3 4 i is the complex number 3 + 4i. In complex mode, -1 sqrt has an answer,\n"
             "and sin, cos and so on work in radians.\n"
+            "This loan is for 30 years at 6% a year, so pmt gives the monthly payment:\n"
+            "  30 years 6 apr 250000 pv 0 fv pmt\n"
+            "n, i%, pv, pmt and fv store the number before them. Straight after another of\n"
+            "these they work out their own value. Money you pay out is negative.\n"
             "Registers and programs are still there the next time you start CCalc.\n"
             "\n"
             << Calculator::commandHelp() <<
@@ -198,7 +206,7 @@ namespace
             "  Tab        finish the name being typed; again for the next one listed\n"
             "  Up, Down   go back to earlier lines\n"
             "  F1 to F9   run programs 1 to 9: F1 is short for gsb 1. F10 runs program 0.\n"
-            "  mem        show the registers, statistics and programs\n"
+            "  mem        show the registers, statistics, programs and financial values\n"
             "  help, ?    this list\n"
             "  quit, exit leave the calculator\n"
             "\n"
@@ -259,6 +267,15 @@ namespace
         bool failed_ = false;
     };
 
+    // Dates start in the order that Windows uses for the user's region.
+    bool regionPutsDayFirst()
+    {
+        DWORD order = 0;  // 0 is month, day, year; 1 is day, month, year; 2 is year, month, day
+        const int read = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IDATE | LOCALE_RETURN_NUMBER,
+            reinterpret_cast<wchar_t*>(&order), sizeof(order) / sizeof(wchar_t));
+        return read > 0 && order == 1;
+    }
+
     // Evaluates the command-line arguments as one line and prints the values left
     // on the stack, one per line with level 1 last. Returns the exit code.
     int runArguments(int argc, char* argv[])
@@ -278,6 +295,7 @@ namespace
         }
 
         Calculator calculator;
+        calculator.setDayFirst(regionPutsDayFirst());
         restoreMemory(calculator, MemoryFile());
         try
         {
@@ -307,6 +325,7 @@ int main(int argc, char* argv[])
         return runArguments(argc, argv);
 
     Calculator calculator;
+    calculator.setDayFirst(regionPutsDayFirst());
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 
     LineEditor editor(highlight, complete, runsAtOnce, functionKeys());
@@ -351,6 +370,7 @@ int main(int argc, char* argv[])
         }
         if (const std::size_t count = calculator.dataCount(); count != dataBefore)
             std::cout << std::format("  {} data point{}\n", count, count == 1 ? "" : "s");
+        std::cout << calculator.financialReport();
         if (const char name = calculator.waitingProgram())
             std::cout << std::format("  Program {} is waiting. Type r/s to go on.\n", name);
         printStack(calculator, editor.interactive());

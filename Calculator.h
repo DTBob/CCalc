@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Finance.h"
+
 #include <array>
 #include <chrono>
 #include <complex>
@@ -55,7 +57,7 @@ public:
         std::size_t length = 0;
         double value = 0.0;                // for a Number
         const Command* command = nullptr;  // for an Operator, Function or Constant
-        char argument = '\0';              // the 2 in "fix 2" or the a in "sto a"
+        char argument = '\0';              // the 2 in "fix 2" or the a in "sto a"; from A for a name such as pv
         std::string error;                 // why the line cannot run, if this token is the reason
     };
 
@@ -85,6 +87,13 @@ public:
 
     // How many points the statistics hold.
     std::size_t dataCount() const { return state_.data.size(); }
+
+    // The financial values and the last cash flow, if the last line used them, as lines
+    // of text. Otherwise it is empty.
+    std::string financialReport() const;
+
+    // Whether dates are typed with the day first, as in 7.042004 for 7 April.
+    void setDayFirst(bool dayFirst) { dayFirst_ = dayFirst; }
 
     // A value as the display setting shows it, such as 3 or 3 + 4i.
     std::string format(Number value) const;
@@ -160,6 +169,9 @@ private:
         bool paired = false;                 // the data has y values as well as x
         Number lastX;                        // level 1 before the last calculation
         bool complexMode = false;
+        Loan loan;
+        std::vector<CashFlow> cashFlows;     // the first is now
+        bool solveNext = false;              // the last command was one such as pv, so the next one works out its value
         std::vector<Frame> waiting;          // stopped at a r/s; each ran the one after it
 
         bool operator==(const State&) const = default;
@@ -196,6 +208,7 @@ private:
     void leaveComplexMode();
 
     Number& storage(char name);
+    Number recall(char name);
     void store(char name, Number value);
 
     bool isZero() const;
@@ -213,6 +226,23 @@ private:
     void pushLine();
     double estimate(double x) const;
     double correlation() const;
+
+    void storeOrSolve(std::size_t index);
+    void storeFinancial(double Loan::* value, double (*convert)(double x));
+    void setPayAtStart(bool payAtStart);
+    void setCompoundOddPeriod(bool compound);
+    void clearFinancial();
+    void amortize(const std::string& origin);
+    void pushSimpleInterest(const std::string& origin);
+    void addCashFlow(bool first);
+    void repeatCashFlow();
+    void pushNetPresentValue(const std::string& origin);
+    void pushInternalRate(const std::string& origin);
+    void pushBondPrice(const std::string& origin);
+    void pushBondYield(const std::string& origin);
+    void pushDepreciation(Depreciation (*method)(const Loan&, double), const std::string& origin);
+    void pushDate(const std::string& origin);
+    void pushDays(const std::string& origin);
 
     std::shared_ptr<const Program> program(char name) const;
     void runFrames(std::vector<Frame>& frames);
@@ -232,16 +262,20 @@ private:
     Number toRectangular(Number value) const;
     std::string formatPart(double value) const;
     std::string formatImaginary(Number value) const;
+    std::string formatCashFlow(std::size_t index) const;
     double roundToDisplay(double value) const;
 
     State state_;
     State undo_;  // the state before the last line that changed it
     AngleMode angleMode_ = AngleMode::Degrees;
     Display display_;
+    bool dayFirst_ = false;
     std::map<char, std::shared_ptr<const Program>> programs_;
     std::mt19937_64 random_{ std::random_device{}() };
 
     bool reportWaiting_ = false;
+    bool reportLoan_ = false;
+    bool reportCashFlow_ = false;
     int depth_ = 0;       // how many programs are running, one inside another
     long long steps_ = 0; // how many steps the current line has run
     std::chrono::steady_clock::time_point deadline_;  // when to give up on the line

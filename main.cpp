@@ -145,21 +145,23 @@ namespace
         for (std::size_t level = shown; level > 0; --level)
         {
             const Calculator::Entry& entry = stack[stack.size() - level];
-            std::cout << std::format("{:>4}: {:>22}", level, calculator.format(entry.value));
+            std::cout << std::format("{:>4}: {}", level, calculator.formatInColumn(entry.value));
             if (!entry.origin.empty())
                 std::cout << "   " << (useColour ? "\x1b[90m" : "") << entry.origin << (useColour ? "\x1b[0m" : "");
             std::cout << '\n';
         }
     }
 
-    std::string_view promptFor(Calculator::AngleMode mode)
+    std::string promptFor(const Calculator& calculator)
     {
-        switch (mode)
+        std::string text;
+        switch (calculator.angleMode())
         {
-        case Calculator::AngleMode::Radians:  return "RAD> ";
-        case Calculator::AngleMode::Gradians: return "GRAD> ";
-        default:                              return "DEG> ";
+        case Calculator::AngleMode::Radians:  text = "RAD"; break;
+        case Calculator::AngleMode::Gradians: text = "GRAD"; break;
+        default:                              text = "DEG"; break;
         }
+        return text + (calculator.complexMode() ? " COMPLEX> " : "> ");
     }
 
     void printHelp()
@@ -185,6 +187,8 @@ namespace
             "  lbl s sto i drop 0 lbl b rcl i + dse i gto b rtn   10 gsb s\n"
             "A program stops at r/s so that you can type a number. Then r/s goes on:\n"
             "  lbl t 0 lbl b r/s + gto b rtn   gsb t   5 r/s   7 r/s\n"
+            "3 4 i is the complex number 3 + 4i. In complex mode, -1 sqrt has an answer,\n"
+            "and sin, cos and so on work in radians.\n"
             "Registers and programs are still there the next time you start CCalc.\n"
             "\n"
             << Calculator::commandHelp() <<
@@ -313,7 +317,7 @@ int main(int argc, char* argv[])
         std::cout << "Your registers and programs from last time are here. Type mem to see them.\n";
 
     std::string input;
-    while (editor.readLine(std::string(promptFor(calculator.angleMode())), input))
+    while (editor.readLine(promptFor(calculator), input))
     {
         std::string line = normalize(input);
         if (line == "quit" || line == "exit")

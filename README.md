@@ -18,6 +18,7 @@ DEG> 3/
 - Numbers can be shown with fixed decimals, or in scientific or engineering notation
 - There are registers to keep values in, statistics with line fitting, and small programs that can make decisions and repeat steps
 - It can solve equations and work out integrals
+- It works with complex numbers, such as the square root of -1
 - Registers and programs are still there the next time you start it
 - Expressions can also be given on the command line, for quick sums and scripts
 
@@ -46,7 +47,7 @@ Level 1 is the top of the stack, the last value entered. In the command list bel
 
 ## Using it interactively
 
-Run `CCalc` with no arguments. The prompt shows the angle mode: `DEG>`, `RAD>` or `GRAD>`. It starts in degrees.
+Run `CCalc` with no arguments. The prompt shows the angle mode: `DEG>`, `RAD>` or `GRAD>`. It starts in degrees. In [complex mode](#complex-numbers) it also says `COMPLEX`.
 
 ### Typing numbers and commands
 
@@ -115,7 +116,7 @@ DEG> 5 0/
    1:                      0
 ```
 
-`undo` puts the stack back as it was before the last line, and also the registers and the statistics. A command that ran by itself counts as a line. Only one step is remembered, so a second `undo` brings the change back.
+`undo` puts the stack back as it was before the last line, and also the registers, the statistics and complex mode. A command that ran by itself counts as a line. Only one step is remembered, so a second `undo` brings the change back.
 
 ## Showing numbers
 
@@ -181,6 +182,50 @@ DEG> clear 6 est
 
 For single values, use `sumx+` instead. To take out a mistake, enter the same values again with `sum-` or `sumx-`. `sumclear` removes all the data.
 
+## Complex numbers
+
+`i` joins two numbers into a complex one, with the real part first. You can then use it like any other number:
+
+```
+DEG> 3 4 i
+   1:                      3 + 4i   3 4 i
+DEG COMPLEX> 1 -2 i *
+   1:                     11 - 2i   3+4i 1-2i *
+```
+
+This also turns on complex mode, which the prompt shows. In this mode, commands give a complex answer where there is no real one. You can turn it on yourself with `complex`:
+
+```
+DEG> -4 sqrt
+  Error: sqrt: the answer is a complex number (type complex to allow that)
+   1:                     -4
+DEG> complex
+   1:                     -4
+DEG COMPLEX> sqrt
+   1:                      0 + 2i   -4 sqrt
+```
+
+`real` turns it off again. It keeps only the real part of every number on the stack.
+
+To take a number apart, `re` gives the real part and `im` the imaginary part. `re<>im` exchanges the two, and `conj` changes the sign of the imaginary part. Registers can hold complex numbers too.
+
+In complex mode, `sin`, `cos`, `tan` and their inverses always work in radians, even if the prompt says `DEG`. The note beside the answer reminds you.
+
+`topolar` and `torect` do use the angle mode. In complex mode they convert one complex number, where the polar form has the radius as its real part and the angle as its imaginary part. This adds 2 at 65° to 3 at 40°, and gives the answer as a radius and an angle:
+
+```
+DEG> fix 2
+  (empty)
+DEG> 2 65 i torect
+   1:                   0.85 + 1.81i   2+65i torect (x, y)
+DEG COMPLEX> 3 40 i torect + topolar
+   1:                   4.89 + 49.96i   3.14336985283833+3.74097840313292i topolar (radius, angle)
+```
+
+If real numbers have a real answer, that is what you get, so `-8 3 root` is still -2. Otherwise, where there are several answers, you get the principal one: `-8 3 inv ^` is 1 + 1.73i in complex mode.
+
+Some commands need real numbers and give an error for complex ones: `mod`, percentages, factorials, statistics, probability, conversions such as `todeg`, and tests that ask which number is larger. The rounding commands work on each part separately.
+
 ## Programs
 
 A program is a series of steps with a name, which is one digit or letter. `lbl` starts it and `rtn` ends it. It is stored, not run. `gsb` then runs it on whatever is on the stack:
@@ -210,7 +255,7 @@ DEG> 3 gsb n
    1:                      3
 ```
 
-The tests are `x=0?`, `x!=0?`, `x<0?`, `x<=0?`, `x>0?` and `x>=0?`, and the same with `y` in place of `0`. They leave the stack as it is. Values that are the same to 15 digits count as equal, so 0.1 + 0.2 is equal to 0.3.
+The tests are `x=0?`, `x!=0?`, `x<0?`, `x<=0?`, `x>0?` and `x>=0?`, and the same with `y` in place of `0`. They leave the stack as it is. Values that are the same to 15 digits count as equal, so 0.1 + 0.2 is equal to 0.3. For complex numbers, only the tests with `=` and `!=` work.
 
 A `rtn` straight after a test does not end the program. It leaves the program early if the test is true. Any other `rtn` ends the program, so what comes after it is not part of it.
 
@@ -285,6 +330,8 @@ The two numbers before it are guesses. The answer is usually near them but need 
 
 The program finds x on several levels of the stack, so it can use it more than once. For x² - 3x - 10, written as (x - 3)x - 10, the steps are `3 - * 10 -`.
 
+The program must give a real number. If it uses complex numbers, end it with `re` or `im` to choose one part. The same goes for integrals.
+
 ### Integrals
 
 `area` works out the integral of a program between two limits:
@@ -302,7 +349,7 @@ Use `rad` for integrals of `sin`, `cos` and so on. In degrees, the answers are n
 
 ## Between sessions
 
-CCalc saves the registers and programs whenever they change, and brings them back the next time you start it. You can close the window at any time without losing them. The stack, the statistics, and the angle and display settings start afresh.
+CCalc saves the registers and programs whenever they change, and brings them back the next time you start it. You can close the window at any time without losing them. The stack, the statistics, complex mode, and the angle and display settings start afresh.
 
 They are in a small text file, `%LOCALAPPDATA%\CCalc\memory.txt`. Nothing in it leaves your PC. To forget everything, close CCalc and delete the file. To keep the file somewhere else, set the environment variable `CCALC_MEMORY` to its full path.
 
@@ -329,7 +376,7 @@ Give CCalc an expression and it prints the result and exits:
 
 If several values are left on the stack, each is printed on its own line with level 1 last. Errors go to standard error and the exit code is 1; otherwise it is 0. `CCalc --help` prints the list of commands.
 
-Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators. In all of them, a test that contains `<`, `>` or `!` needs quotes.
+Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators. In all of them, `re<>im` and any test that contains `<`, `>` or `!` need quotes.
 
 Input can also be redirected from a file or another program. Each line then runs as if you had pressed Enter after it, without colours or completion.
 
@@ -390,8 +437,8 @@ Where a name is followed by *n*, type a digit. For *r* (a register) and *p* (a p
 | `grad` | work in gradians, 400 to a full turn |
 | `todeg` | x converted from radians to degrees |
 | `torad` | x converted from degrees to radians |
-| `topolar` | the point x, y as a radius (level 1) and an angle (level 2) |
-| `torect` | radius x and angle y as the point x (level 1), y (level 2) |
+| `topolar` | the point x, y as a radius (level 1) and an angle (level 2); [different in complex mode](#complex-numbers) |
+| `torect` | radius x and angle y as the point x (level 1), y (level 2); also different in complex mode |
 | `tohms` | hours as h.mmss, so 1.5 becomes 1.3, meaning 1 hour 30 minutes; also works for degrees |
 | `fromhms` | h.mmss as hours |
 
@@ -412,6 +459,18 @@ Where a name is followed by *n*, type a digit. For *r* (a register) and *p* (a p
 | --- | --- |
 | `pi` | 3.14159265358979 |
 | `e` | 2.71828182845905 |
+
+### Complex numbers
+
+| Command | What it does |
+| --- | --- |
+| `i` | join y and x into y + xi |
+| `re<>im` | exchange the real and imaginary parts |
+| `re` | the real part |
+| `im` | the imaginary part, as a real number |
+| `conj` | change the sign of the imaginary part |
+| `complex` | turn on complex mode, which allows complex answers |
+| `real` | turn it off, and keep only the real parts |
 
 ### Stack
 
@@ -516,7 +575,9 @@ CCalc does not copy the HP-15C key for key. The stack has no limit, numbers have
 
 Programs can run each other up to 100 levels deep instead of 7. A line in CCalc holds a whole program, so `lbl` names are its own, and `gto` looks for them there first.
 
-It does not have complex numbers, matrices, flags or indirect addressing. The HP-15C keeps everything when you switch it off, but CCalc keeps only the registers and programs.
+Complex numbers follow the HP-15C, including radians for `sin` and the choice of answer where there are several. But CCalc always shows both parts, `chs` changes the sign of both, and a register holds the whole number. Where the HP-15C would ignore the imaginary part, CCalc gives an error.
+
+It does not have matrices, flags or indirect addressing. The HP-15C keeps everything when you switch it off, but CCalc keeps only the registers and programs.
 
 ## Building
 
@@ -549,7 +610,7 @@ To add a function, add a line to the table in `Calculator::commands()`. Help, co
 { "Arithmetic", "half", "", "x / 2", [](double x) { return x / 2.0; } },
 ```
 
-The fields are the group, the name, another name if there is one, the help text and the function. A function of two values takes `(double y, double x)`.
+The fields are the group, the name, another name if there is one, the help text and the function. A function of two values takes `(double y, double x)`. To make it work with complex numbers too, wrap it as in `ComplexUnary{ [](auto x) { return x / 2.0; } }`, or `ComplexBinary` for two values.
 
 ## Licence
 

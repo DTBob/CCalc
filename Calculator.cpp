@@ -6,6 +6,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <format>
 #include <limits>
@@ -16,6 +17,8 @@
 
 namespace
 {
+    using Number = Calculator::Number;
+
     constexpr double DegreesPerRadian = 180.0 / std::numbers::pi;
     constexpr double NotANumber = std::numeric_limits<double>::quiet_NaN();
 
@@ -47,6 +50,21 @@ namespace
     std::string formatNumber(double value)
     {
         return std::format("{:.15g}", value);
+    }
+
+    // Without spaces, so that 3+4i stands out as one number among others.
+    std::string formatNumber(Number value)
+    {
+        if (value.imag() == 0.0)
+            return formatNumber(value.real());
+        return std::format("{}{}{}i", formatNumber(value.real()), value.imag() < 0.0 ? "" : "+", formatNumber(value.imag()));
+    }
+
+    double requireReal(Number value)
+    {
+        if (value.imag() != 0.0)
+            throw CalcError("does not work with complex numbers");
+        return value.real();
     }
 
     // A number in decimal, to 15 digits: d.dddd times 10 to the exponent. Rounding is
@@ -144,11 +162,19 @@ namespace
             text.insert(whole, 1, '.');
         return (number.negative ? "-" : "") + text;
     }
+
     double divide(double y, double x)
     {
         if (x == 0.0)
             throw CalcError("division by zero");
         return y / x;
+    }
+
+    Number divide(Number y, Number x)
+    {
+        if (x == 0.0)
+            throw CalcError("division by zero");
+        return x.imag() == 0.0 ? y / x.real() : y / x;
     }
 
     // The result takes the sign of x, so -7 3 mod is 2.
@@ -191,6 +217,11 @@ namespace
         if (x == y || (std::fabs(x - y) < 1e-13 * std::fabs(x) && formatNumber(x) == formatNumber(y)))
             return 0;
         return x < y ? -1 : 1;
+    }
+
+    bool isSame(Number x, Number y)
+    {
+        return compare(x.real(), y.real()) == 0 && compare(x.imag(), y.imag()) == 0;
     }
 
     void requireCounts(double y, double x)
@@ -279,6 +310,104 @@ namespace
         }
     }
 
+    double squareRoot(double x)
+    {
+        return std::sqrt(x);
+    }
+
+    Number squareRoot(Number x)
+    {
+        if (x.real() != 0.0)
+            return std::sqrt(x);
+        // The library can give two parts that differ in the last digit.
+        const double part = std::sqrt(std::fabs(x.imag()) / 2.0);
+        return { part, std::copysign(part, x.imag()) };
+    }
+
+    double power(double y, double x)
+    {
+        return std::pow(y, x);
+    }
+
+    // y to the power x. If there are several answers, this is the principal one, which
+    // for the cube root of -8 is 1 + 1.73i and not -2.
+    Number power(Number y, Number x)
+    {
+        if (y == 0.0)
+            return x.real() > 0.0 ? 0.0 : NotANumber;
+
+        const double exponent = x.real();
+        if (x.imag() != 0.0)
+        {
+            if (y.imag() != 0.0 || y.real() < 0.0)
+                return std::exp(x * std::log(y));
+            const double angle = x.imag() * std::log(y.real());
+            return std::pow(y.real(), exponent) * Number(std::cos(angle), std::sin(angle));
+        }
+
+        // Multiplying is exact for whole numbers, so that i squared is -1.
+        if (exponent == std::trunc(exponent) && std::fabs(exponent) <= 1000.0)
+        {
+            Number result = 1.0;
+            Number factor = y;
+            for (int left = static_cast<int>(std::fabs(exponent)); left > 0; left /= 2)
+            {
+                if (left % 2 == 1)
+                    result *= factor;
+                factor *= factor;
+            }
+            if (std::isfinite(result.real()) && std::isfinite(result.imag()) && result != 0.0)
+                return exponent < 0.0 ? divide(1.0, result) : result;
+        }
+        if (exponent == 0.5)
+            return squareRoot(y);
+
+        const double size = std::pow(std::abs(y), exponent);
+        if (y.real() != 0.0 && y.imag() != 0.0)
+        {
+            const double angle = std::arg(y) * exponent;
+            return size * Number(std::cos(angle), std::sin(angle));
+        }
+        // From an axis, whole quarter turns lead exactly to an axis.
+        const double degrees = (y.imag() == 0.0 ? 180.0 : std::copysign(90.0, y.imag())) * exponent;
+        return size * Number(sineByQuarters(degrees, 90.0, 1), sineByQuarters(degrees, 90.0, 0));
+    }
+
+    Number root(Number y, Number x)
+    {
+        return power(y, divide(1.0, x));
+    }
+
+    double square(double x)
+    {
+        return x * x;
+    }
+
+    // The real part is x^2 - y^2, but that loses digits when the parts are nearly the same.
+    Number square(Number x)
+    {
+        return { (x.real() - x.imag()) * (x.real() + x.imag()), 2.0 * x.real() * x.imag() };
+    }
+
+    // realLog is the same log for real numbers, which is more exact on either axis.
+    Number logarithm(Number x, double (*realLog)(double), double base)
+    {
+        const Number natural = std::log(x);
+        const bool onAxis = x.real() == 0.0 || x.imag() == 0.0;
+        return { onAxis ? realLog(std::fabs(x.real() + x.imag())) : natural.real() / std::log(base), natural.imag() / std::log(base) };
+    }
+
+    // The inverse functions have a line in the complex plane where the answer jumps. On
+    // it, these give the same answers as the HP-15C, so that the inverse sine of -2 is
+    // minus that of 2. The library gives those from above the line, or to its right.
+    bool isAboveOne(Number x) { return x.imag() == 0.0 && x.real() > 1.0; }
+    bool isBelowMinusI(Number x) { return x.real() == 0.0 && x.imag() < -1.0; }
+    Number inverseSine(Number x) { return isAboveOne(x) ? std::conj(std::asin(x)) : std::asin(x); }
+    Number inverseCosine(Number x) { return isAboveOne(x) ? std::conj(std::acos(x)) : std::acos(x); }
+    Number inverseTangent(Number x) { return isBelowMinusI(x) ? -std::conj(std::atan(x)) : std::atan(x); }
+    Number inverseSinh(Number x) { return isBelowMinusI(x) ? -std::conj(std::asinh(x)) : std::asinh(x); }
+    Number inverseTanh(Number x) { return isAboveOne(x) ? std::conj(std::atanh(x)) : std::atanh(x); }
+
     // Puts a variable back to what it was at the end of the block.
     class Restored
     {
@@ -303,11 +432,50 @@ struct Calculator::Command
     using Unary = double (*)(double x);
     using Binary = double (*)(double y, double x);  // x is level 1, y is level 2
     using Dependent = double (*)(const Calculator&, double x);  // depends on a setting or on stored data
-    struct Conversion  // turns levels 2 and 1 into two other values
+
+    // Functions that also take complex numbers. One lambda with auto parameters can
+    // serve as both. The real one gives NaN where the answer is complex.
+    struct ComplexUnary
+    {
+        double (*real)(double x);
+        Number (*complex)(Number x);
+
+        template <typename Both>
+            requires std::convertible_to<Both, double (*)(double)> && std::convertible_to<Both, Number (*)(Number)>
+        constexpr ComplexUnary(Both both) : real(both), complex(both) {}
+        constexpr ComplexUnary(double (*real)(double), Number (*complex)(Number)) : real(real), complex(complex) {}
+    };
+    struct ComplexBinary
+    {
+        double (*real)(double y, double x);
+        Number (*complex)(Number y, Number x);
+
+        template <typename Both>
+            requires std::convertible_to<Both, double (*)(double, double)> && std::convertible_to<Both, Number (*)(Number, Number)>
+        constexpr ComplexBinary(Both both) : real(both), complex(both) {}
+    };
+    struct Trigonometric
+    {
+        Dependent inAngleMode;
+        ComplexUnary inRadians;  // for complex mode, as on the HP-15C
+    };
+    struct EachPart  // works on the real and imaginary parts separately
+    {
+        Dependent run;
+    };
+    struct ComplexEntry  // gives a complex number, and so turns on complex mode
+    {
+        std::size_t arity;
+        Number (*run)(Number y, Number x);
+    };
+
+    struct Conversion  // turns levels 2 and 1 into two other values, or the parts of a complex number
     {
         std::pair<double, double> (*run)(const Calculator&, double y, double x);
         std::string_view level2;  // what the results are
         std::string_view level1;
+        Number (*complex)(const Calculator&, Number x);
+        std::string_view parts;  // what the real and imaginary parts of the result are
     };
     struct Action  // rearranges the stack, changes a setting or stores something
     {
@@ -336,20 +504,26 @@ struct Calculator::Command
     std::string_view name;
     std::string_view alias;
     std::string_view help;
-    std::variant<double, Unary, Binary, Dependent, Conversion, Action, ArgumentAction, ProgramStart, ProgramEnd, Jump, Call, Pause, Test> operation;  // a double is a constant
+    std::variant<double, Unary, Binary, Dependent, ComplexUnary, ComplexBinary, Trigonometric, EachPart, ComplexEntry, Conversion, Action, ArgumentAction, ProgramStart, ProgramEnd, Jump, Call, Pause, Test> operation;  // a double is a constant
 
     template <typename Kind>
     bool is() const { return std::holds_alternative<Kind>(operation); }
 
-    std::size_t arity() const
+    std::size_t arity(bool complexMode) const
     {
         if (const auto* action = std::get_if<Action>(&operation))
             return action->arity;
+        if (const auto* entry = std::get_if<ComplexEntry>(&operation))
+            return entry->arity;
         if (const auto* action = std::get_if<ArgumentAction>(&operation))
             return action->arity;
         if (const auto* test = std::get_if<Test>(&operation))
             return test->arity;
-        return is<Binary>() || is<Conversion>() ? 2 : is<Unary>() || is<Dependent>() ? 1 : 0;
+        if (is<Conversion>())
+            return complexMode ? 1 : 2;
+        if (is<Binary>() || is<ComplexBinary>())
+            return 2;
+        return is<Unary>() || is<Dependent>() || is<ComplexUnary>() || is<Trigonometric>() || is<EachPart>() ? 1 : 0;
     }
 
     Argument argument() const
@@ -387,6 +561,11 @@ namespace
 
 std::span<const Calculator::Command> Calculator::commands()
 {
+    using ComplexUnary = Command::ComplexUnary;
+    using ComplexBinary = Command::ComplexBinary;
+    using Trigonometric = Command::Trigonometric;
+    using EachPart = Command::EachPart;
+    using ComplexEntry = Command::ComplexEntry;
     using Action = Command::Action;
     using Conversion = Command::Conversion;
     using WithArgument = Command::ArgumentAction;
@@ -394,61 +573,69 @@ std::span<const Calculator::Command> Calculator::commands()
     using enum Command::Argument;
 
     static constexpr Command table[] = {
-        { "Arithmetic", "+", "", "y + x", [](double y, double x) { return y + x; } },
-        { "Arithmetic", "-", "", "y - x", [](double y, double x) { return y - x; } },
-        { "Arithmetic", "*", "", "y * x", [](double y, double x) { return y * x; } },
-        { "Arithmetic", "/", "", "y / x", [](double y, double x) { return divide(y, x); } },
+        { "Arithmetic", "+", "", "y + x", ComplexBinary{ [](auto y, auto x) { return y + x; } } },
+        { "Arithmetic", "-", "", "y - x", ComplexBinary{ [](auto y, auto x) { return y - x; } } },
+        { "Arithmetic", "*", "", "y * x", ComplexBinary{ [](auto y, auto x) { return y * x; } } },
+        { "Arithmetic", "/", "", "y / x", ComplexBinary{ [](auto y, auto x) { return divide(y, x); } } },
         { "Arithmetic", "%", "", "x percent of y", [](double y, double x) { return y * x / 100.0; } },
         { "Arithmetic", "delta%", "d%", "percent change, y to x", [](double y, double x) { return divide(x - y, y) * 100.0; } },
         { "Arithmetic", "mod", "", "remainder of y / x", [](double y, double x) { return modulo(y, x); } },
-        { "Arithmetic", "chs", "neg", "change sign", [](double x) { return -x; } },
-        { "Arithmetic", "inv", "", "1 / x", [](double x) { return divide(1.0, x); } },
-        { "Arithmetic", "abs", "", "absolute value", [](double x) { return std::fabs(x); } },
+        { "Arithmetic", "chs", "neg", "change sign", ComplexUnary{ [](auto x) { return -x; } } },
+        { "Arithmetic", "inv", "", "1 / x", ComplexUnary{ [](auto x) { return divide(decltype(x)(1.0), x); } } },
+        { "Arithmetic", "abs", "", "absolute value", ComplexUnary{ [](double x) { return std::fabs(x); }, [](Number x) { return Number(std::abs(x)); } } },
         { "Arithmetic", "!", "fact", "factorial", [](double x) { return factorial(x); } },
 
-        { "Powers and logs", "^", "pow", "y to the power x", [](double y, double x) { return std::pow(y, x); } },
-        { "Powers and logs", "root", "", "x-th root of y", [](double y, double x) { return root(y, x); } },
-        { "Powers and logs", "sq", "", "x squared", [](double x) { return x * x; } },
-        { "Powers and logs", "sqrt", "", "square root", [](double x) { return std::sqrt(x); } },
-        { "Powers and logs", "cbrt", "", "cube root", [](double x) { return std::cbrt(x); } },
-        { "Powers and logs", "exp", "", "e to the power x", [](double x) { return std::exp(x); } },
-        { "Powers and logs", "alog", "", "10 to the power x", [](double x) { return std::pow(10.0, x); } },
-        { "Powers and logs", "ln", "", "natural log", [](double x) { return std::log(x); } },
-        { "Powers and logs", "log", "log10", "log base 10", [](double x) { return std::log10(x); } },
-        { "Powers and logs", "log2", "", "log base 2", [](double x) { return std::log2(x); } },
+        { "Powers and logs", "^", "pow", "y to the power x", ComplexBinary{ [](auto y, auto x) { return power(y, x); } } },
+        { "Powers and logs", "root", "", "x-th root of y", ComplexBinary{ [](auto y, auto x) { return root(y, x); } } },
+        { "Powers and logs", "sq", "", "x squared", ComplexUnary{ [](auto x) { return square(x); } } },
+        { "Powers and logs", "sqrt", "", "square root", ComplexUnary{ [](auto x) { return squareRoot(x); } } },
+        { "Powers and logs", "cbrt", "", "cube root", ComplexUnary{ [](double x) { return std::cbrt(x); }, [](Number x) { return root(x, 3.0); } } },
+        { "Powers and logs", "exp", "", "e to the power x", ComplexUnary{ [](auto x) { return std::exp(x); } } },
+        { "Powers and logs", "alog", "", "10 to the power x", ComplexUnary{ [](auto x) { return power(decltype(x)(10.0), x); } } },
+        { "Powers and logs", "ln", "", "natural log", ComplexUnary{ [](auto x) { return std::log(x); } } },
+        { "Powers and logs", "log", "log10", "log base 10", ComplexUnary{ [](double x) { return std::log10(x); }, [](Number x) { return logarithm(x, std::log10, 10.0); } } },
+        { "Powers and logs", "log2", "", "log base 2", ComplexUnary{ [](double x) { return std::log2(x); }, [](Number x) { return logarithm(x, std::log2, 2.0); } } },
 
-        { "Trigonometry", "sin", "", "sine", [](const Calculator& c, double x) { return c.sine(x); } },
-        { "Trigonometry", "asin", "", "inverse sine", [](const Calculator& c, double x) { return c.fromRadians(std::asin(x)); } },
-        { "Trigonometry", "cos", "", "cosine", [](const Calculator& c, double x) { return c.cosine(x); } },
-        { "Trigonometry", "acos", "", "inverse cosine", [](const Calculator& c, double x) { return c.fromRadians(std::acos(x)); } },
-        { "Trigonometry", "tan", "", "tangent", [](const Calculator& c, double x) { return c.tangent(x); } },
-        { "Trigonometry", "atan", "", "inverse tangent", [](const Calculator& c, double x) { return c.fromRadians(std::atan(x)); } },
-        { "Trigonometry", "sinh", "", "hyperbolic sine", [](double x) { return std::sinh(x); } },
-        { "Trigonometry", "asinh", "", "inverse of sinh", [](double x) { return std::asinh(x); } },
-        { "Trigonometry", "cosh", "", "hyperbolic cosine", [](double x) { return std::cosh(x); } },
-        { "Trigonometry", "acosh", "", "inverse of cosh", [](double x) { return std::acosh(x); } },
-        { "Trigonometry", "tanh", "", "hyperbolic tangent", [](double x) { return std::tanh(x); } },
-        { "Trigonometry", "atanh", "", "inverse of tanh", [](double x) { return std::atanh(x); } },
+        { "Trigonometry", "sin", "", "sine", Trigonometric{ [](const Calculator& c, double x) { return c.sine(x); }, [](auto x) { return std::sin(x); } } },
+        { "Trigonometry", "asin", "", "inverse sine", Trigonometric{ [](const Calculator& c, double x) { return c.fromRadians(std::asin(x)); }, { [](double x) { return std::asin(x); }, inverseSine } } },
+        { "Trigonometry", "cos", "", "cosine", Trigonometric{ [](const Calculator& c, double x) { return c.cosine(x); }, [](auto x) { return std::cos(x); } } },
+        { "Trigonometry", "acos", "", "inverse cosine", Trigonometric{ [](const Calculator& c, double x) { return c.fromRadians(std::acos(x)); }, { [](double x) { return std::acos(x); }, inverseCosine } } },
+        { "Trigonometry", "tan", "", "tangent", Trigonometric{ [](const Calculator& c, double x) { return c.tangent(x); }, [](auto x) { return std::tan(x); } } },
+        { "Trigonometry", "atan", "", "inverse tangent", Trigonometric{ [](const Calculator& c, double x) { return c.fromRadians(std::atan(x)); }, { [](double x) { return std::atan(x); }, inverseTangent } } },
+        { "Trigonometry", "sinh", "", "hyperbolic sine", ComplexUnary{ [](auto x) { return std::sinh(x); } } },
+        { "Trigonometry", "asinh", "", "inverse of sinh", ComplexUnary{ [](double x) { return std::asinh(x); }, inverseSinh } },
+        { "Trigonometry", "cosh", "", "hyperbolic cosine", ComplexUnary{ [](auto x) { return std::cosh(x); } } },
+        { "Trigonometry", "acosh", "", "inverse of cosh", ComplexUnary{ [](auto x) { return std::acosh(x); } } },
+        { "Trigonometry", "tanh", "", "hyperbolic tangent", ComplexUnary{ [](auto x) { return std::tanh(x); } } },
+        { "Trigonometry", "atanh", "", "inverse of tanh", ComplexUnary{ [](double x) { return std::atanh(x); }, inverseTanh } },
 
         { "Angles and time", "deg", "", "work in degrees", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Degrees; } } },
         { "Angles and time", "rad", "", "work in radians", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Radians; } } },
         { "Angles and time", "todeg", "", "radians to degrees", [](double x) { return x * DegreesPerRadian; } },
         { "Angles and time", "torad", "", "degrees to radians", [](double x) { return x / DegreesPerRadian; } },
-        { "Angles and time", "topolar", "", "y, x to angle, radius", Conversion{ [](const Calculator& c, double y, double x) { return std::pair(c.fromRadians(std::atan2(y, x)), std::hypot(x, y)); }, "angle", "radius" } },
-        { "Angles and time", "torect", "", "angle, radius to y, x", Conversion{ [](const Calculator& c, double y, double x) { return std::pair(x * c.sine(y), x * c.cosine(y)); }, "y", "x" } },
+        { "Angles and time", "topolar", "", "y, x to angle, radius", Conversion{ [](const Calculator& c, double y, double x) { return std::pair(c.fromRadians(std::atan2(y, x)), std::hypot(x, y)); }, "angle", "radius", [](const Calculator& c, Number x) { return c.toPolar(x); }, "radius, angle" } },
+        { "Angles and time", "torect", "", "angle, radius to y, x", Conversion{ [](const Calculator& c, double y, double x) { return std::pair(x * c.sine(y), x * c.cosine(y)); }, "y", "x", [](const Calculator& c, Number x) { return c.toRectangular(x); }, "x, y" } },
         { "Angles and time", "tohms", "", "hours to h.mmss", [](double x) { return toHoursMinutesSeconds(x); } },
         { "Angles and time", "fromhms", "", "h.mmss to hours", [](double x) { return fromHoursMinutesSeconds(x); } },
         { "Angles and time", "grad", "", "work in gradians", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Gradians; } } },
 
-        { "Rounding", "round", "", "nearest whole number", [](double x) { return std::round(x); } },
-        { "Rounding", "floor", "", "round down", [](double x) { return std::floor(x); } },
-        { "Rounding", "int", "", "whole part", [](double x) { return std::trunc(x); } },
-        { "Rounding", "ceil", "", "round up", [](double x) { return std::ceil(x); } },
-        { "Rounding", "frac", "", "fractional part", [](double x) { return x - std::trunc(x); } },
-        { "Rounding", "rnd", "", "round to what is shown", [](const Calculator& c, double x) { return c.roundToDisplay(x); } },
+        { "Rounding", "round", "", "nearest whole number", EachPart{ [](const Calculator&, double x) { return std::round(x); } } },
+        { "Rounding", "floor", "", "round down", EachPart{ [](const Calculator&, double x) { return std::floor(x); } } },
+        { "Rounding", "int", "", "whole part", EachPart{ [](const Calculator&, double x) { return std::trunc(x); } } },
+        { "Rounding", "ceil", "", "round up", EachPart{ [](const Calculator&, double x) { return std::ceil(x); } } },
+        { "Rounding", "frac", "", "fractional part", EachPart{ [](const Calculator&, double x) { return x - std::trunc(x); } } },
+        { "Rounding", "rnd", "", "round to what is shown", EachPart{ [](const Calculator& c, double x) { return c.roundToDisplay(x); } } },
 
         { "Constants", "pi", "", "3.14159...", std::numbers::pi },
         { "Constants", "e", "", "2.71828...", std::numbers::e },
+
+        { "Complex numbers", "i", "", "y + xi: 3 4 i is 3 + 4i", ComplexEntry{ 2, [](Number y, Number x) { return Number(requireReal(y), requireReal(x)); } } },
+        { "Complex numbers", "re<>im", "", "exchange the two parts", ComplexEntry{ 1, [](Number, Number x) { return Number(x.imag(), x.real()); } } },
+        { "Complex numbers", "re", "", "real part", ComplexUnary{ [](double x) { return x; }, [](Number x) { return Number(x.real()); } } },
+        { "Complex numbers", "im", "", "imaginary part", ComplexUnary{ [](double) { return 0.0; }, [](Number x) { return Number(x.imag()); } } },
+        { "Complex numbers", "conj", "", "change the sign of im", ComplexUnary{ [](double x) { return x; }, [](Number x) { return std::conj(x); } } },
+        { "Complex numbers", "complex", "", "allow complex answers", Action{ 0, [](Calculator& c) { c.state_.complexMode = true; } } },
+        { "Complex numbers", "real", "", "real numbers only", Action{ 0, [](Calculator& c) { c.leaveComplexMode(); } } },
 
         { "Stack", "dup", "", "copy level 1", Action{ 1, [](Calculator& c) { const Entry top = c.state_.stack.back(); c.push(top.value, top.origin); } } },
         { "Stack", "drop", "", "remove level 1", Action{ 1, [](Calculator& c) { c.pop(); } } },
@@ -486,7 +673,7 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Probability", "comb", "", "ways to pick x out of y", [](double y, double x) { return combinations(y, x); } },
         { "Probability", "perm", "", "the same, if order matters", [](double y, double x) { return permutations(y, x); } },
         { "Probability", "rand", "", "random, from 0 up to 1", Action{ 0, [](Calculator& c) { c.push(static_cast<double>(c.random_() >> 11) * 0x1p-53, "rand"); } } },
-        { "Probability", "seed", "", "restart rand from x", Action{ 1, [](Calculator& c) { c.random_.seed(std::bit_cast<std::uint64_t>(c.pop())); } } },
+        { "Probability", "seed", "", "restart rand from x", Action{ 1, [](Calculator& c) { c.random_.seed(std::bit_cast<std::uint64_t>(c.popReal())); } } },
 
         { "Programs", "lbl", "", "start of program p", Command::ProgramStart{} },
         { "Programs", "rtn", "", "end of the program", Command::ProgramEnd{} },
@@ -495,14 +682,14 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Programs", "area", "", "integral of p, y to x", WithArgument{ Program, 2, [](Calculator& c, char p, const std::string& origin) { c.integrateProgram(p, origin); } } },
         { "Programs", "r/s", "", "stop a program, or go on", Command::Pause{} },
 
-        { "Tests and loops", "x=0?", "", "next step only if x = 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() == 0; } } },
-        { "Tests and loops", "x!=0?", "", "if x is not 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() != 0; } } },
+        { "Tests and loops", "x=0?", "", "next step only if x = 0", Test{ None, 1, [](Calculator& c, char) { return c.isZero(); } } },
+        { "Tests and loops", "x!=0?", "", "if x is not 0", Test{ None, 1, [](Calculator& c, char) { return !c.isZero(); } } },
         { "Tests and loops", "x<0?", "", "if x < 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() < 0; } } },
         { "Tests and loops", "x<=0?", "", "if x <= 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() <= 0; } } },
         { "Tests and loops", "x>0?", "", "if x > 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() > 0; } } },
         { "Tests and loops", "x>=0?", "", "if x >= 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() >= 0; } } },
-        { "Tests and loops", "x=y?", "", "if x = y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() == 0; } } },
-        { "Tests and loops", "x!=y?", "", "if x is not y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() != 0; } } },
+        { "Tests and loops", "x=y?", "", "if x = y", Test{ None, 2, [](Calculator& c, char) { return c.isSameAsY(); } } },
+        { "Tests and loops", "x!=y?", "", "if x is not y", Test{ None, 2, [](Calculator& c, char) { return !c.isSameAsY(); } } },
         { "Tests and loops", "x<y?", "", "if x < y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() < 0; } } },
         { "Tests and loops", "x<=y?", "", "if x <= y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() <= 0; } } },
         { "Tests and loops", "x>y?", "", "if x > y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() > 0; } } },
@@ -854,7 +1041,7 @@ bool Calculator::run(const Token& token)
     };
 
     std::vector<Entry>& stack = state_.stack;
-    const std::size_t needed = command.arity();
+    const std::size_t needed = command.arity(state_.complexMode);
     if (stack.size() < needed)
         throw CalcError(std::format("{}: needs {} value{} on the stack", name(), needed, needed == 1 ? "" : "s"));
 
@@ -871,12 +1058,15 @@ bool Calculator::run(const Token& token)
     // An error puts back what was on the stack. If it is inside a program, whatever
     // ran the program does that.
     std::vector<Entry> before;
+    const bool modeBefore = state_.complexMode;
     if (depth_ == 0)
         before = stack;
     const auto putBack = [&]
     {
-        if (depth_ == 0)
-            stack = before;
+        if (depth_ > 0)
+            return;
+        stack = before;
+        state_.complexMode = modeBefore;
     };
 
     try
@@ -906,25 +1096,64 @@ bool Calculator::run(const Token& token)
         }
         else
         {
-            const double x = pop();
+            const Number x = pop();
             if (const auto* unary = std::get_if<Command::Unary>(&command.operation))
             {
-                push((*unary)(x), origin);
+                push((*unary)(requireReal(x)), origin);
             }
             else if (const auto* dependent = std::get_if<Command::Dependent>(&command.operation))
             {
-                push((*dependent)(*this, x), origin);
+                push((*dependent)(*this, requireReal(x)), origin);
             }
             else if (const auto* binary = std::get_if<Command::Binary>(&command.operation))
             {
-                push((*binary)(pop(), x), origin);
+                push((*binary)(popReal(), requireReal(x)), origin);
+            }
+            else if (const auto* complexUnary = std::get_if<Command::ComplexUnary>(&command.operation))
+            {
+                push(apply(*complexUnary, x), origin);
+            }
+            else if (const auto* complexBinary = std::get_if<Command::ComplexBinary>(&command.operation))
+            {
+                push(apply(*complexBinary, pop(), x), origin);
+            }
+            else if (const auto* trigonometric = std::get_if<Command::Trigonometric>(&command.operation))
+            {
+                if (state_.complexMode)
+                {
+                    const bool worthSaying = depth_ == 0 && angleMode_ != AngleMode::Radians;
+                    push(apply(trigonometric->inRadians, x), origin + (worthSaying ? " (radians)" : ""));
+                }
+                else
+                {
+                    const double result = trigonometric->inAngleMode(*this, x.real());
+                    if (std::isnan(result))
+                        apply(trigonometric->inRadians, x);  // complains if the answer is complex
+                    push(result, origin);
+                }
+            }
+            else if (const auto* eachPart = std::get_if<Command::EachPart>(&command.operation))
+            {
+                push({ eachPart->run(*this, x.real()), eachPart->run(*this, x.imag()) }, origin);
+            }
+            else if (const auto* entry = std::get_if<Command::ComplexEntry>(&command.operation))
+            {
+                push(entry->run(needed == 2 ? pop() : Number(), x), origin);
+                state_.complexMode = true;
             }
             else
             {
                 const auto& conversion = std::get<Command::Conversion>(command.operation);
-                const auto [level2, level1] = conversion.run(*this, pop(), x);
-                push(level2, std::format("{} ({})", origin, conversion.level2));
-                push(level1, std::format("{} ({})", origin, conversion.level1));
+                if (state_.complexMode)
+                {
+                    push(conversion.complex(*this, x), std::format("{} ({})", origin, conversion.parts));
+                }
+                else
+                {
+                    const auto [level2, level1] = conversion.run(*this, popReal(), x.real());
+                    push(level2, std::format("{} ({})", origin, conversion.level2));
+                    push(level1, std::format("{} ({})", origin, conversion.level1));
+                }
             }
             state_.lastX = x;
         }
@@ -942,47 +1171,91 @@ bool Calculator::run(const Token& token)
     return true;
 }
 
-// Only finite values ever reach the stack.
-void Calculator::push(double value, std::string origin)
+// Only finite values ever reach the stack. A complex one turns on complex mode.
+void Calculator::push(Number value, std::string origin)
 {
-    if (std::isnan(value))
-        throw CalcError("not defined for this value");
-    if (std::isinf(value))
+    if (std::isinf(value.real()) || std::isinf(value.imag()))
         throw CalcError("result is infinite or too large");
+    if (std::isnan(value.real()) || std::isnan(value.imag()))
+        throw CalcError("not defined for this value");
     if (depth_ > 0 && state_.stack.size() >= MaxStack)
         throw ProgramError(std::format("stopped, because the program has put {} values on the stack", MaxStack));
-    if (value == 0.0)
-        value = 0.0;  // turns -0 into 0
-    state_.stack.push_back({ value, std::move(origin) });
+    if (value.imag() != 0.0)
+        state_.complexMode = true;
+    // Adding 0 turns -0 into 0.
+    state_.stack.push_back({ { value.real() + 0.0, value.imag() + 0.0 }, std::move(origin) });
 }
 
-double Calculator::pop()
+Calculator::Number Calculator::pop()
 {
-    const double value = state_.stack.back().value;
+    const Number value = state_.stack.back().value;
     state_.stack.pop_back();
     return value;
 }
 
-double& Calculator::storage(char name)
+double Calculator::popReal()
+{
+    return requireReal(pop());
+}
+
+// Real numbers give a real answer if there is one, so that they give the same answers
+// in and out of complex mode.
+template <typename Function, typename... Operands>
+Calculator::Number Calculator::apply(const Function& function, Operands... operands) const
+{
+    if (((operands.imag() == 0.0) && ...))
+    {
+        const double result = function.real(operands.real()...);
+        if (!std::isnan(result))
+            return result;
+        if (!state_.complexMode)
+            throw CalcError("the answer is a complex number (type complex to allow that)");
+    }
+    return function.complex(operands...);
+}
+
+// Drops the imaginary parts, as the HP-15C does when it leaves complex mode.
+void Calculator::leaveComplexMode()
+{
+    state_.complexMode = false;
+    state_.lastX = state_.lastX.real();
+    for (Entry& entry : state_.stack)
+    {
+        if (entry.value.imag() != 0.0)
+            entry = { entry.value.real(), formatNumber(entry.value) + " real" };
+    }
+}
+
+Calculator::Number& Calculator::storage(char name)
 {
     return state_.registers[isDigit(name) ? name - '0' : name - 'a' + 10];
 }
 
-void Calculator::store(char name, double value)
+void Calculator::store(char name, Number value)
 {
-    if (!std::isfinite(value))
+    if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
         throw CalcError("result is infinite or too large");
     storage(name) = value;
 }
 
+bool Calculator::isZero() const
+{
+    return isSame(state_.stack.back().value, 0.0);
+}
+
+bool Calculator::isSameAsY() const
+{
+    return isSame(state_.stack.back().value, state_.stack[state_.stack.size() - 2].value);
+}
+
 int Calculator::compareWithZero() const
 {
-    return compare(state_.stack.back().value, 0.0);
+    return compare(requireReal(state_.stack.back().value), 0.0);
 }
 
 int Calculator::compareWithY() const
 {
-    return compare(state_.stack.back().value, state_.stack[state_.stack.size() - 2].value);
+    return compare(requireReal(state_.stack.back().value), requireReal(state_.stack[state_.stack.size() - 2].value));
 }
 
 // Moves a loop counter on by one step, up or down, and returns whether the loop goes
@@ -990,7 +1263,7 @@ int Calculator::compareWithY() const
 // and the size of the step, where 00 means 1. So 10 counts down to 0 in steps of 1.
 bool Calculator::count(char name, int direction)
 {
-    const double value = storage(name);
+    const double value = requireReal(storage(name));
     const double control = std::floor(scaledFraction(std::fabs(value), 100000.0));  // xxxyy
     const double end = std::floor(control / 100.0);
     const double size = control - end * 100.0;
@@ -1006,8 +1279,8 @@ Calculator::DataPoint Calculator::popPoint(bool paired)
         throw CalcError(state_.paired ? "the data so far is pairs; use sum+ and sum-, or sumclear to start again"
                                       : "the data so far is single values; use sumx+ and sumx-, or sumclear to start again");
     }
-    const double x = pop();
-    return { x, paired ? pop() : 0.0 };
+    const double x = popReal();
+    return { x, paired ? popReal() : 0.0 };
 }
 
 void Calculator::addPoint(bool paired)
@@ -1230,30 +1503,34 @@ double Calculator::valueOfProgram(char name, double x)
     {
         Calculator& calculator;
         std::vector<Entry> stack;
-        double lastX;
+        Number lastX;
+        bool complexMode;
 
         ~Restore()
         {
             calculator.state_.stack = std::move(stack);
             calculator.state_.lastX = lastX;
+            calculator.state_.complexMode = complexMode;
         }
     };
 
-    const Restore restore{ *this, std::exchange(state_.stack, std::vector<Entry>(4, Entry{ x, {} })), state_.lastX };
+    const Restore restore{ *this, std::exchange(state_.stack, std::vector<Entry>(4, Entry{ x, {} })), state_.lastX, state_.complexMode };
     std::vector<Frame> frames{ { program(name), name } };
     runFrames(frames);
     if (!frames.empty())
         throw ProgramError("a program cannot stop at a r/s while solve or area is running it");
     if (state_.stack.empty())
         throw CalcError("the program leaves nothing on the stack");
-    return state_.stack.back().value;
+    if (state_.stack.back().value.imag() != 0.0)
+        throw CalcError("the program gives a complex number; end it with re or im to use one part");
+    return state_.stack.back().value.real();
 }
 
 void Calculator::solve(char name, const std::string& origin)
 {
     program(name);  // complain now if there is none
-    const double x = pop();
-    const double y = pop();
+    const double x = popReal();
+    const double y = popReal();
 
     std::string failure;
     const auto root = findRoot([&](double at)
@@ -1283,8 +1560,8 @@ void Calculator::solve(char name, const std::string& origin)
 void Calculator::integrateProgram(char name, const std::string& origin)
 {
     program(name);
-    const double x = pop();
-    const double y = pop();
+    const double x = popReal();
+    const double y = popReal();
 
     const auto integral = integrate([&](double at)
     {
@@ -1336,7 +1613,35 @@ double Calculator::fromRadians(double radians) const
     return angleMode_ == AngleMode::Radians ? radians : radians * (2.0 * quarterTurn() / std::numbers::pi);
 }
 
-std::string Calculator::format(double value) const
+// The radius as the real part and the angle as the imaginary part.
+Calculator::Number Calculator::toPolar(Number value) const
+{
+    return { std::abs(value), fromRadians(std::arg(value)) };
+}
+
+Calculator::Number Calculator::toRectangular(Number value) const
+{
+    return value.real() * Number(cosine(value.imag()), sine(value.imag()));
+}
+
+std::string Calculator::format(Number value) const
+{
+    return formatPart(value.real()) + formatImaginary(value);
+}
+
+std::string Calculator::formatInColumn(Number value) const
+{
+    return std::format("{:>22}{}", formatPart(value.real()), formatImaginary(value));
+}
+
+std::string Calculator::formatImaginary(Number value) const
+{
+    if (value.imag() == 0.0)
+        return {};
+    return std::format(" {} {}i", value.imag() < 0.0 ? '-' : '+', formatPart(std::fabs(value.imag())));
+}
+
+std::string Calculator::formatPart(double value) const
 {
     switch (display_.mode)
     {
@@ -1364,7 +1669,7 @@ std::string Calculator::memoryList() const
             continue;
         if (text.empty())
             text += "Registers\n";
-        text += std::format("{:>4}: {:>22}\n", registerName(i), format(state_.registers[i]));
+        text += std::format("{:>4}: {}\n", registerName(i), formatInColumn(state_.registers[i]));
     }
 
     if (!state_.data.empty())
@@ -1407,8 +1712,14 @@ std::map<std::string, std::string> Calculator::stored() const
     std::map<std::string, std::string> items;
     for (std::size_t i = 0; i < state_.registers.size(); ++i)
     {
-        if (state_.registers[i] != 0.0)
-            items[std::format("register {}", registerName(i))] = std::format("{}", state_.registers[i]);  // every digit
+        const Number value = state_.registers[i];
+        if (value == 0.0)
+            continue;
+        // With every digit, and as it would be typed: 3 or 3 4 i.
+        std::string& text = items[std::format("register {}", registerName(i))];
+        text = std::format("{}", value.real());
+        if (value.imag() != 0.0)
+            text += std::format(" {} i", value.imag());
     }
     for (const auto& [name, stored] : programs_)
         items[std::format("program {}", name)] = stored->text;
@@ -1424,9 +1735,11 @@ bool Calculator::restore(std::string_view name, std::string_view text)
     if (name == std::format("register {}", letter))
     {
         const std::vector<Token> tokens = tokenize(text);
-        if (tokens.size() != 1 || tokens.front().kind != Token::Kind::Number)
+        const auto isNumber = [](const Token& token) { return token.kind == Token::Kind::Number; };
+        const bool isComplex = tokens.size() == 3 && tokens[2].command == find("i");
+        if ((tokens.size() != 1 && !isComplex) || !isNumber(tokens[0]) || (isComplex && !isNumber(tokens[1])))
             return false;
-        storage(letter) = tokens.front().value;
+        storage(letter) = { tokens[0].value, isComplex ? tokens[1].value : 0.0 };
         undo_.registers = state_.registers;  // so that undo does not take it away
         return true;
     }

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <complex>
 #include <map>
 #include <memory>
 #include <random>
@@ -24,11 +25,13 @@ class Calculator
 public:
     struct Command;  // an entry in the command table, private to Calculator.cpp
 
+    using Number = std::complex<double>;  // the imaginary part of a real number is 0
+
     enum class AngleMode { Degrees, Radians, Gradians };
 
     struct Entry
     {
-        double value = 0.0;
+        Number value;
         std::string origin;  // what gave the value, such as "100 200 +"; empty if it was typed in
 
         bool operator==(const Entry&) const = default;
@@ -74,14 +77,20 @@ public:
 
     AngleMode angleMode() const { return angleMode_; }
 
+    // In complex mode, -1 sqrt has an answer. Otherwise every number on the stack is real.
+    bool complexMode() const { return state_.complexMode; }
+
     // The program that is waiting at a r/s, if the last line left it there, or '\0'.
     char waitingProgram() const { return reportWaiting_ && !state_.waiting.empty() ? state_.waiting.front().name : '\0'; }
 
     // How many points the statistics hold.
     std::size_t dataCount() const { return state_.data.size(); }
 
-    // A value as the display setting shows it.
-    std::string format(double value) const;
+    // A value as the display setting shows it, such as 3 or 3 + 4i.
+    std::string format(Number value) const;
+
+    // The same for a list, where all the real parts line up on the right.
+    std::string formatInColumn(Number value) const;
 
     // What is in the registers, the statistics and the programs, laid out for display.
     std::string memoryList() const;
@@ -146,10 +155,11 @@ private:
     struct State
     {
         std::vector<Entry> stack;
-        std::array<double, 36> registers{};  // 0 to 9, then a to z
+        std::array<Number, 36> registers{};  // 0 to 9, then a to z
         std::vector<DataPoint> data;
         bool paired = false;                 // the data has y values as well as x
-        double lastX = 0.0;                  // level 1 before the last calculation
+        Number lastX;                        // level 1 before the last calculation
+        bool complexMode = false;
         std::vector<Frame> waiting;          // stopped at a r/s; each ran the one after it
 
         bool operator==(const State&) const = default;
@@ -175,12 +185,21 @@ private:
     bool step(const Token& token);
     bool run(const Token& token);
     void countStep();
-    void push(double value, std::string origin = {});
-    double pop();
+    void push(Number value, std::string origin = {});
+    Number pop();
+    double popReal();
 
-    double& storage(char name);
-    void store(char name, double value);
+    // Work out a function that also takes complex numbers. Function is one of the kinds
+    // of command in Calculator.cpp.
+    template <typename Function, typename... Operands>
+    Number apply(const Function& function, Operands... operands) const;
+    void leaveComplexMode();
 
+    Number& storage(char name);
+    void store(char name, Number value);
+
+    bool isZero() const;
+    bool isSameAsY() const;
     int compareWithZero() const;
     int compareWithY() const;
     bool count(char name, int direction);
@@ -209,6 +228,10 @@ private:
     double cosine(double angle) const;
     double tangent(double angle) const;
     double fromRadians(double radians) const;
+    Number toPolar(Number value) const;
+    Number toRectangular(Number value) const;
+    std::string formatPart(double value) const;
+    std::string formatImaginary(Number value) const;
     double roundToDisplay(double value) const;
 
     State state_;

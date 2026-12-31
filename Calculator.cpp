@@ -1171,7 +1171,7 @@ void Calculator::evaluate(std::string_view line)
     reportLoan_ = false;
     reportCashFlow_ = false;
     stoppedAt_ = 0;
-    steppedOver_ = 0;
+    steppedOver_.reset();
     linesAdded_ = 0;
     programNote_.clear();
     matrixNote_.clear();
@@ -1206,6 +1206,7 @@ void Calculator::evaluate(std::string_view line)
         for (std::size_t i = 0; i < tokens.size();)
         {
             std::size_t end = i + 1;
+            linesAdded_ = 0;  // anything after them may have moved to another line
             if (goesInProgram(tokens[i]))
             {
                 while (end < tokens.size() && goesInProgram(tokens[end]))

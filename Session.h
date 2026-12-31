@@ -31,6 +31,7 @@ public:
         std::string error;               // why the calculation stopped, or empty
         std::vector<std::string> notes;  // more about the result, a line each
         bool showsGraph = false;         // the calculator has a graph to show with it
+        bool showsGuide = false;         // in the window
     };
 
     Session();
@@ -71,6 +72,7 @@ public:
     static std::string help();
 
 private:
+    std::string programLine(std::size_t line, const Calculator::Step& step) const;
     std::string programText(std::size_t first, std::size_t last) const;
 
     Calculator calculator_;

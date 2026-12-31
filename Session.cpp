@@ -19,6 +19,7 @@ namespace
     // Handled here instead of by the calculator, and only when alone on a line.
     constexpr Calculator::Suggestion LineCommands[] = {
         { "help", "list the commands" },
+        { "guide", "open the full guide, with examples" },
         { "mem", "show what is stored" },
         { "list", "show the lines of the program" },
         { "graph", "show the graph again" },
@@ -177,11 +178,12 @@ std::string Session::prompt() const
 
 std::string Session::programLine(std::size_t line) const
 {
-    const std::string number = calculator_.lineLabel(line);
-    if (line == 0)
-        return number;
-    const Calculator::Step& step = calculator_.programLines()[line - 1];
-    return std::format("{}{:>9}   {}", number, Keypad::keycodes(step, calculator_.model()), Calculator::stepName(step));
+    return line == 0 ? calculator_.lineLabel(0) : programLine(line, calculator_.programLines()[line - 1]);
+}
+
+std::string Session::programLine(std::size_t line, const Calculator::Step& step) const
+{
+    return std::format("{}{:>9}   {}", calculator_.lineLabel(line, step), Keypad::keycodes(step, calculator_.model()), Calculator::stepName(step));
 }
 
 std::string Session::programText(std::size_t first, std::size_t last) const
@@ -206,6 +208,8 @@ Session::Outcome Session::run(const std::string& input)
         return { Kind::Quit };
     if (line == "ui")
         return { Kind::OpenWindow };
+    if (line == "guide")
+        return { .kind = Kind::OpenWindow, .showsGuide = true };
     if (line == "help" || line == "?")
         return { Kind::Text, help() };
     if (line == "mem")
@@ -240,8 +244,8 @@ Session::Outcome Session::run(const std::string& input)
         if (!report.empty())
             outcome.notes.push_back(report);
     }
-    if (const std::size_t stepped = calculator_.steppedOver())
-        outcome.notes.push_back(programLine(stepped));
+    if (const auto& stepped = calculator_.steppedOver())
+        outcome.notes.push_back(programLine(stepped->line, stepped->step));
     if (const std::size_t stopped = calculator_.stoppedAt())
         outcome.notes.push_back(std::format("Stopped at line {}. Type r/s to go on.", calculator_.lineNumber(stopped)));
     if (calculator_.programMode())
@@ -299,6 +303,8 @@ std::string Session::saveMemory()
 std::string Session::help()
 {
     return
+        "\n"
+        "This is a summary. Type guide to read the full guide, with many more examples.\n"
         "\n"
         "Type a number and press Enter to put it on the stack. As on the HP calculators,\n"
         "Enter copies it, and the next number takes the place of the copy. A command\n"
@@ -362,12 +368,14 @@ std::string Session::help()
         "  list       show the lines of the program\n"
         "  graph      show the graph again\n"
         "  ui         open a window with keys to click, like an HP-15C or HP-12C\n"
+        "  guide      open the full guide, with examples, in the window\n"
         "  help, ?    this list\n"
         "  quit, exit leave the calculator\n"
         "\n"
         "From a command prompt, ccalc 100 200 + prints 300 and exits. Put the\n"
         "expression in quotes if it uses characters special to your shell, such\n"
         "as ^ in cmd or * in bash:  ccalc \"2 10^\"\n"
-        "ccalc ui opens the window without keeping the command prompt busy.\n"
+        "ccalc ui opens the window without keeping the command prompt busy, and\n"
+        "ccalc guide does the same with the guide in it.\n"
         "\n";
 }

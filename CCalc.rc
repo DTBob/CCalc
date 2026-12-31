@@ -1,2 +1,5 @@
 // Windows shows the icon with the lowest number as the program's icon.
 1 ICON "CCalc.ico"
+
+// The guide that the window shows.
+2 RCDATA "README.md"

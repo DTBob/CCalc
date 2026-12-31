@@ -188,8 +188,14 @@ public:
     // The line where the last line of input left a program waiting, or 0.
     std::size_t stoppedAt() const { return stoppedAt_; }
 
-    // The line of the program that sst has just run, or 0.
-    std::size_t steppedOver() const { return steppedOver_; }
+    // The line of the program that sst has just run. What came after sst may have changed the
+    // program, so this has the step as well.
+    struct SteppedLine
+    {
+        std::size_t line;
+        Step step;
+    };
+    const std::optional<SteppedLine>& steppedOver() const { return steppedOver_; }
 
     // How many lines it added to the program. They end at programPosition().
     std::size_t linesAdded() const { return linesAdded_; }
@@ -219,6 +225,7 @@ public:
     // The same with a dash after it, or as on the HP-15C with a u if the line works as in
     // USER mode.
     std::string lineLabel(std::size_t line) const;
+    std::string lineLabel(std::size_t line, const Step& step) const;
 
     // The step as it would be typed, such as "sto 5".
     static std::string stepName(const Step& step);
@@ -599,7 +606,7 @@ private:
     bool reportLoan_ = false;
     bool reportCashFlow_ = false;
     std::size_t stoppedAt_ = 0;
-    std::size_t steppedOver_ = 0;
+    std::optional<SteppedLine> steppedOver_;
     std::size_t linesAdded_ = 0;
     std::string programNote_;
     std::string matrixNote_;

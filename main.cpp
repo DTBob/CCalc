@@ -209,12 +209,12 @@ namespace
     }
 
     // Lets the user carry on in the window, with the same stack, until it is closed.
-    void openWindow(Session& session, InputLine& input)
+    void openWindow(Session& session, InputLine& input, bool startsWithGuide)
     {
         std::cout << "  Opening the window. Close it to go on here." << std::endl;
         try
         {
-            showWindow(session, input);
+            showWindow(session, input, startsWithGuide);
         }
         catch (const std::runtime_error& error)
         {
@@ -222,15 +222,15 @@ namespace
         }
     }
 
-    // CCalc ui. A program that the console waits for would keep it busy for as long as
+    // CCalc ui, or CCalc guide. A program that the console waits for would keep it busy for as long as
     // the window is open, so another one without a console shows the window.
-    int runWindow()
+    int runWindow(bool startsWithGuide)
     {
         try
         {
             if (GetConsoleCP() != 0)
             {
-                startWindowAlone();
+                startWindowAlone(startsWithGuide);
                 return 0;
             }
 
@@ -239,7 +239,7 @@ namespace
             std::string warnings;
             for (const std::string& warning : session.restoreMemory())
                 warnings += (warnings.empty() ? "" : "   ") + warning;
-            showWindow(session, input, warnings);
+            showWindow(session, input, startsWithGuide, warnings);
             return 0;
         }
         catch (const std::runtime_error& error)
@@ -267,8 +267,8 @@ namespace
             std::cout << Session::help();
             return 0;
         }
-        if (line == "ui")
-            return runWindow();
+        if (line == "ui" || line == "guide")
+            return runWindow(line == "guide");
 
         Session session;
         printWarnings(session.restoreMemory());
@@ -327,7 +327,7 @@ int main(int argc, char* argv[])
         if (outcome.kind == Session::Outcome::Kind::Quit)
             break;
         if (outcome.kind == Session::Outcome::Kind::OpenWindow)
-            openWindow(session, input);
+            openWindow(session, input, outcome.showsGuide);
         printOutcome(outcome, calculator, editor.interactive());
         if (editor.interactive())
         {

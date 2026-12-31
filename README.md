@@ -26,6 +26,7 @@ DEG> 3/
 - Registers, matrices and programs are still there the next time you start it
 - Expressions can also be given on the command line, for quick sums and scripts
 - If you would rather click, there is [a window](#the-window) with keys laid out like those of the HP-15C and HP-12C
+- This guide is part of the program: [type `guide`](#this-guide-in-the-window) to read it while you calculate
 
 ## Download
 
@@ -144,6 +145,7 @@ A key only types its command into the line, so it does the same as typing the co
 | Ctrl+V | paste into the line, without running it |
 | Ctrl+Z | the same as the UNDO key |
 | Ctrl+Tab | go to the other page |
+| Ctrl+P | print the help or the guide, while it is open |
 
 These are worth knowing:
 
@@ -179,6 +181,24 @@ A [graph](#graphs) takes the place of the keys, and you can go on typing while i
 | Esc | go back to the keys |
 
 The keys in this table are for the graph only while nothing is typed. To find where a curve crosses 0, click on each side of that place and type `solve a`. For the area below a part of the curve, click where the part starts and where it ends, and type `area a`.
+
+### This guide in the window
+
+Press Guide, or type `guide`, to read all of this in the window. Like a graph, it takes the place of the keys, and you can go on typing while it is there, to try the examples. Click a chapter on the left to go there. `guide` also works at the prompt of the console, and `CCalc guide` opens only the window, as `CCalc ui` does.
+
+| Mouse or key | What it does to the guide |
+| --- | --- |
+| wheel, or the scroll bar | move through the text, or through the list of chapters |
+| Up, Down | move by two lines |
+| Page Up, Page Down | move by a page |
+| Home, End | go to the start or the end |
+| click a link | go to that part of the guide, or open that web page in your browser |
+| Back | return to where you were before you clicked a chapter or a link |
+| Esc, or Keys | go back to the keys |
+
+Here too, the keys are for the guide only while nothing is typed. Help is shorter: it is the same summary of the commands that `help` gives in the console.
+
+To print the guide, press Print or Ctrl+P. It is about 30 pages, so the print dialog of Windows lets you choose: All is the whole guide, Selection is only the chapter that you are reading, and Pages takes page numbers, such as 5-8. Help has a Print button too, for its 4 pages. So have `mem` and `list` when you type them in the window, so that you can keep your registers and programs on paper. To get a PDF, choose the printer Microsoft Print to PDF.
 
 ## Showing numbers
 
@@ -1218,6 +1238,7 @@ These only work alone on a line.
 | `list` | show the lines of the program |
 | `graph` | show the [graph](#graphs) again |
 | `ui` | open [the window](#the-window) |
+| `guide` | open [this guide](#this-guide-in-the-window) in the window |
 | `help`, `?` | list the commands |
 | `quit`, `exit` | leave the calculator |
 
@@ -1285,10 +1306,16 @@ The x64 Release build also signs the program when the author's signing script is
 | `LineEditor.h`, `LineEditor.cpp` | reads and draws the line in the console |
 | `Keypad.h`, `Keypad.cpp` | the keys of the window and what each one types |
 | `GraphView.h`, `GraphView.cpp` | the graph in the window |
+| `Guide.h`, `Guide.cpp` | reads this file for the window, which shows it as the guide |
+| `GuideLayout.h`, `GuideLayout.cpp` | where everything in the guide goes, in the window and on paper |
+| `GuideView.h`, `GuideView.cpp` | the guide in the window |
+| `GuidePages.h`, `GuidePages.cpp` | the pages of the guide when it is printed |
+| `Printer.h`, `Printer.cpp` | the print dialog, and printing text and boxes |
+| `ScrollBar.h`, `ScrollBar.cpp` | the scroll bars of the window |
 | `Canvas.h`, `Canvas.cpp` | draws boxes, lines and text in the window |
 | `Window.h`, `Window.cpp` | the window: where everything is, the mouse and the keyboard |
 | `main.cpp` | the console, and the command-line arguments |
-| `CCalc.rc`, `CCalc.ico` | the program's icon |
+| `CCalc.rc`, `CCalc.ico` | the program's icon, and this file, so that the program contains it |
 
 To add a function, add a line to the table in `Calculator::commands()`. Help, colouring and completion pick it up from there:
 
@@ -1299,6 +1326,8 @@ To add a function, add a line to the table in `Calculator::commands()`. Help, co
 The fields are the group, the name, another name if there is one, the help text and the function. A function of two values takes `(double y, double x)`. To make it work with complex numbers too, wrap it as in `ComplexUnary{ [](auto x) { return x / 2.0; } }`, or `ComplexBinary` for two values.
 
 To give it a key in the window too, put it in one of the tables in `Keypad.cpp`.
+
+The window shows only the kinds of Markdown that this file uses: headings, paragraphs, lists with one level, tables, examples, `code`, *emphasis* and links.
 
 ## Licence
 

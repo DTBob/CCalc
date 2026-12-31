@@ -91,7 +91,12 @@ std::string Calculator::lineNumber(std::size_t line) const
 
 std::string Calculator::lineLabel(std::size_t line) const
 {
-    const bool advances = line > 0 && isA<Command::AdvancingAction>(programLines()[line - 1]);
+    return line == 0 ? lineNumber(0) + '-' : lineLabel(line, programLines()[line - 1]);
+}
+
+std::string Calculator::lineLabel(std::size_t line, const Step& step) const
+{
+    const bool advances = isA<Command::AdvancingAction>(step);
     return lineNumber(line) + (advances && model_ == Model::Scientific ? 'u' : '-');
 }
 
@@ -309,6 +314,9 @@ void Calculator::setModel(Model model)
         return;
     setProgramMode(false);
     model_ = model;
+    // These were about the other program.
+    stoppedAt_ = 0;
+    steppedOver_.reset();
 }
 
 void Calculator::moveTo(const Argument& argument)
@@ -343,6 +351,13 @@ void Calculator::stepForward()
         place.position = line == place.lines->size() ? 0 : line + 1;
         return;
     }
+    // The end of the lines counts as line 0.
+    const std::shared_ptr<const Lines> lines = place.lines;
+    const auto remember = [&](std::size_t line)
+    {
+        if (line > 0 && line <= lines->size())
+            steppedOver_ = { line, (*lines)[line - 1] };
+    };
     const Restored stop(canStop_, true);
     stopping_ = false;
     try
@@ -351,11 +366,11 @@ void Calculator::stepForward()
     }
     catch (const CalcError& error)
     {
-        steppedOver_ = place.position;
+        remember(place.position);
         place.failed = place.position;
         throw ProgramFailure(std::format("line {}: {}", lineNumber(place.position), error.what()));
     }
-    steppedOver_ = line_;
+    remember(line_);
 }
 
 // Runs the lines from the position on. Returns true when they have come to an end, and

@@ -3,11 +3,19 @@
 #include "Calculator.h"
 #include "Canvas.h"
 #include "GraphView.h"
+#include "Guide.h"
+#include "GuideLayout.h"
+#include "GuidePages.h"
+#include "GuideView.h"
 #include "InputLine.h"
 #include "Keypad.h"
+#include "Printer.h"
+#include "ScrollBar.h"
 #include "Session.h"
 
 #include <dwmapi.h>
+#include <objbase.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -51,6 +59,7 @@ namespace
     constexpr float InputHeight = 42.0f;
     constexpr float OptionHeight = 28.0f;
     constexpr float HelpLineHeight = 19.0f;
+    constexpr float HelpPadding = 10.0f;     // above and below it
     constexpr float MatrixRowHeight = 18.0f;
     constexpr float SmallestMatrixText = 11.0f;
     constexpr int MaxOptionsShown = 12;
@@ -96,7 +105,8 @@ namespace
         const char* command;
         float width;
     };
-    constexpr Button Buttons[] = { { L"All digits", "std", 82.0f }, { L"Help", "help", 54.0f }, { L"Graph", "graph", 58.0f }, { L"Plot", "plot", 50.0f } };
+    constexpr Button Buttons[] = { { L"All digits", "std", 78.0f }, { L"Help", "help", 48.0f }, { L"Guide", "guide", 52.0f },
+        { L"Graph", "graph", 54.0f }, { L"Plot", "plot", 46.0f } };
 
     std::wstring widen(std::string_view text)
     {
@@ -105,6 +115,31 @@ namespace
             result += static_cast<unsigned char>(c);
         return result;
     }
+
+    std::string narrow(std::wstring_view text)
+    {
+        std::string result;
+        for (const wchar_t c : text)
+            result += c < 256 ? static_cast<char>(c) : '?';
+        return result;
+    }
+
+    // What some parts of Windows need for as long as they are in use.
+    class ComLibrary
+    {
+    public:
+        ComLibrary() : result_(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+        ~ComLibrary()
+        {
+            if (SUCCEEDED(result_))
+                CoUninitialize();
+        }
+        ComLibrary(const ComLibrary&) = delete;
+        ComLibrary& operator=(const ComLibrary&) = delete;
+
+    private:
+        HRESULT result_;
+    };
 
     // The colours of the console, by their ANSI codes, made to suit the dark background.
     unsigned colourOf(int code)
@@ -134,7 +169,7 @@ namespace
     void loadLibraries()
     {
         bool found = true;
-        for (const wchar_t* name : { L"user32.dll", L"dwmapi.dll", L"d2d1.dll", L"dwrite.dll" })
+        for (const wchar_t* name : { L"user32.dll", L"dwmapi.dll", L"d2d1.dll", L"dwrite.dll", L"ole32.dll", L"shell32.dll" })
             found = found && LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!found || !GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"))
             throw std::runtime_error("this version of Windows cannot show the window");
@@ -143,7 +178,7 @@ namespace
     class Window
     {
     public:
-        Window(Session& session, InputLine& input, const std::string& message);
+        Window(Session& session, InputLine& input, const std::string& message, bool startsWithGuide);
         ~Window();
         Window(const Window&) = delete;
         Window& operator=(const Window&) = delete;
@@ -157,13 +192,22 @@ namespace
         // Something that can be clicked.
         struct Target
         {
-            enum class Kind { None, Page, Button, Input, Option, HelpText, Graph, GraphButton, Key };
+            enum class Kind
+            {
+                None, Page, Button, Input, Option, ScrollBar, HelpText, HelpPrint, Graph, GraphButton,
+                Guide, GuideButton, Chapter, Link, Key
+            };
 
             Kind kind = Kind::None;
             int index = 0;
 
             bool operator==(const Target&) const = default;
         };
+
+        // What takes the place of the keys. Help goes over all of them.
+        enum class Panel { Keys, Graph, Guide };
+
+        enum class Bar { Options, Help, Guide, Chapters };
 
         // Where everything is, in units of the design.
         struct Layout
@@ -191,6 +235,9 @@ namespace
         Area optionsArea(const Layout& layout) const;
         Area lowerArea(const Layout& layout) const;
         int optionsShown() const;
+        int helpLines(const Layout& layout) const;
+        Area helpPrintArea(const Layout& layout) const;
+        ScrollBar scrollBar(const Layout& layout, Bar bar) const;
         Target targetAt(const Layout& layout, float x, float y) const;
         const std::vector<Calculator::Entry>& shownStack() const;
 
@@ -206,13 +253,17 @@ namespace
         void drawKey(const Area& area, const Keypad::Key& key, Target target);
         void drawBracket(const Layout& layout);
         void drawOptions(const Layout& layout);
+        void drawScrollBar(const Layout& layout, Bar bar);
         void drawHelp(const Layout& layout);
+        void drawGuide(const Layout& layout);
         void drawTip(const Layout& layout);
 
         void mouseMoved(float x, float y);
         void mousePressed(float x, float y);
         void mouseReleased();
         void mouseWheel(float notches);
+        void pointAgain();
+        void dragScrollBar(float y);
         void activate(Target target);
         bool keyPressed(unsigned code);
         void edit(const InputLine::Key& key);
@@ -229,10 +280,13 @@ namespace
         void paste();
         void scrollHelp(int lines);
         void closeHelp();
+        void print();
         void showGraph(bool isNew);
-        void closeGraph();
         void graphMoved();
         void updateGraph();
+        void showGuide();
+        void openAddress(const std::wstring& address);
+        void showKeys();
         void restartCaret();
 
         Session& session_;
@@ -244,15 +298,18 @@ namespace
 
         std::string message_;
         bool isError_ = false;
-        std::vector<std::wstring> help_;  // the answer to help or mem, over the keys; empty if closed
-        std::size_t helpTop_ = 0;         // the first line of it that shows
-        std::size_t helpShown_ = 0;       // how many lines there is room for
+        std::vector<std::wstring> help_;  // the answer to help, mem or list, over the keys; empty if closed
+        std::wstring helpTitle_;          // of its pages when it is printed
+        int helpTop_ = 0;                 // the first line of it that shows
         int firstOption_ = 0;             // the first completion that shows
 
-        // The graph is over the keys as well, but typing does not close it. When it moves,
-        // the curves move along, and the timer has them worked out again.
+        // Unlike help, the graph and the guide stay there while the user types.
+        Panel panel_ = Panel::Keys;
+        GuideView guideView_;
+        bool startsWithGuide_;
+
+        // When the graph moves, the curves move along, and the timer has them worked out again.
         GraphView graphView_;
-        bool graphShown_ = false;
         bool graphTimerSet_ = false;
         bool updatingGraph_ = false;
         Canvas::Position dragFrom_;
@@ -269,6 +326,9 @@ namespace
 
         Target hovered_;
         Target pressed_;
+        Canvas::Position mouse_{ -1.0f, -1.0f };  // in pixels
+        float grabbedAt_ = 0.0f;   // how far down the thumb of a scroll bar
+        float linesToTurn_ = 0.0f;  // of the wheel, if it has turned by less than a line
         bool showTip_ = false;
         bool caretVisible_ = true;
         float inputLeft_ = 0.0f;    // where the typed text starts
@@ -276,8 +336,9 @@ namespace
         float digitWidth_ = 1.0f;   // of a typed character
     };
 
-    Window::Window(Session& session, InputLine& input, const std::string& message)
-        : session_(session), input_(input), keypad_(session.calculator()), message_(message), isError_(!message.empty())
+    Window::Window(Session& session, InputLine& input, const std::string& message, bool startsWithGuide)
+        : session_(session), input_(input), keypad_(session.calculator()), message_(message), isError_(!message.empty()),
+          startsWithGuide_(startsWithGuide)
     {
         input_.clear();
         listenerBefore_ = session_.calculator().listen({ [this] { return stopWanted(); }, [this] { return pause(); } });
@@ -314,6 +375,13 @@ namespace
         const COLORREF titleColour = RGB(0x2B, 0x2D, 0x32);
         DwmSetWindowAttribute(handle_, DWMWA_CAPTION_COLOR, &titleColour, sizeof(titleColour));
         sizeToScreen();
+        if (startsWithGuide_)
+        {
+            const std::string warning = message_;
+            showGuide();
+            if (!warning.empty())
+                message_ = warning;
+        }
         ShowWindow(handle_, SW_SHOWNORMAL);
         SetForegroundWindow(handle_);
     }
@@ -438,7 +506,8 @@ namespace
             mouseMoved(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
             return 0;
         case WM_MOUSELEAVE:
-            if (pressed_.kind != Target::Kind::Graph)  // dragging it goes on outside
+            // Dragging these goes on outside.
+            if (pressed_.kind != Target::Kind::Graph && pressed_.kind != Target::Kind::ScrollBar)
                 mouseMoved(-1.0f, -1.0f);
             return 0;
         case WM_LBUTTONDOWN:
@@ -457,12 +526,16 @@ namespace
             mouseWheel(static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA);
             return 0;
         case WM_SETCURSOR:
-            if (LOWORD(lParam) == HTCLIENT && (hovered_.kind == Target::Kind::Input || hovered_.kind == Target::Kind::Graph))
+        {
+            const LPCWSTR cursor = hovered_.kind == Target::Kind::Input ? IDC_IBEAM : hovered_.kind == Target::Kind::Graph ? IDC_CROSS
+                : hovered_.kind == Target::Kind::Link ? IDC_HAND : nullptr;
+            if (LOWORD(lParam) == HTCLIENT && cursor)
             {
-                SetCursor(LoadCursorW(nullptr, hovered_.kind == Target::Kind::Input ? IDC_IBEAM : IDC_CROSS));
+                SetCursor(LoadCursorW(nullptr, cursor));
                 return TRUE;
             }
             break;
+        }
         case WM_KEYDOWN:
             if (keyPressed(static_cast<unsigned>(wParam)))
                 return 0;
@@ -511,7 +584,8 @@ namespace
         layout.height = client.bottom / layout.scale;
 
         const bool financial = keypad_.page() == Keypad::Page::Financial;
-        const float extra = std::max(layout.height - DesignHeight, 0.0f);
+        // In a tall window there are more levels, unless the guide can use the room.
+        const float extra = panel_ == Panel::Guide ? 0.0f : std::max(layout.height - DesignHeight, 0.0f);
         const int extraLevels = static_cast<int>(extra / LevelHeight);
         layout.levels = (financial ? 3 : 5) + extraLevels;
         layout.display = { Margin, 52.0f, layout.width - 2.0f * Margin, 0.0f };
@@ -565,16 +639,51 @@ namespace
         return { layout.display.x + 40.0f, layout.display.bottom(), 420.0f, optionsShown() * OptionHeight + 8.0f };
     }
 
-    // Where the keys are, or help or the graph instead.
+    // Where the keys are, or something else instead.
     Area Window::lowerArea(const Layout& layout) const
     {
         const float top = layout.display.bottom() + Gap;
         return { Margin, top, layout.width - 2.0f * Margin, layout.height - Margin - top };
     }
 
+    // How many lines of help there is room for.
+    int Window::helpLines(const Layout& layout) const
+    {
+        return std::max(static_cast<int>((lowerArea(layout).height - 2.0f * HelpPadding) / HelpLineHeight), 1);
+    }
+
+    Area Window::helpPrintArea(const Layout& layout) const
+    {
+        constexpr float Width = 52.0f;
+        const Area area = lowerArea(layout);
+        return { area.right() - ScrollBar::Width - Gap - Width, area.y + 10.0f, Width, 24.0f };
+    }
+
+    ScrollBar Window::scrollBar(const Layout& layout, Bar bar) const
+    {
+        const auto inLines = [](const Area& area, std::size_t total, int shown, int top)
+        {
+            return ScrollBar::at(area, static_cast<float>(total), static_cast<float>(shown), static_cast<float>(top));
+        };
+        switch (bar)
+        {
+        case Bar::Options: return inLines(optionsArea(layout), input_.completion().options.size(), optionsShown(), firstOption_);
+        case Bar::Help:    return inLines(lowerArea(layout), help_.size(), helpLines(layout), helpTop_);
+        case Bar::Guide:   return guideView_.bar(GuideView::Bar::Text);
+        default:           return guideView_.bar(GuideView::Bar::Chapters);
+        }
+    }
+
     Window::Target Window::targetAt(const Layout& layout, float x, float y) const
     {
         using Kind = Target::Kind;
+        const auto isOn = [&](Bar bar)
+        {
+            const ScrollBar place = scrollBar(layout, bar);
+            return place.isNeeded() && place.track.contains(x, y);
+        };
+        const auto on = [](Bar bar) { return Target{ Kind::ScrollBar, static_cast<int>(bar) }; };
+
         for (const int page : { 0, 1 })
         {
             if (pageArea(page).contains(x, y))
@@ -589,14 +698,41 @@ namespace
             return { Kind::Input };
         if (const Area area = optionsArea(layout); optionsShown() > 0 && area.contains(x, y))
         {
+            if (isOn(Bar::Options))
+                return on(Bar::Options);
             const int row = std::clamp(static_cast<int>((y - area.y - 4.0f) / OptionHeight), 0, optionsShown() - 1);
             return { Kind::Option, firstOption_ + row };
         }
+        const Area area = lowerArea(layout);
         if (!help_.empty())
-            return { lowerArea(layout).contains(x, y) ? Kind::HelpText : Kind::None };
-        if (graphShown_)
         {
-            const Area area = lowerArea(layout);
+            if (isOn(Bar::Help))
+                return on(Bar::Help);
+            if (helpPrintArea(layout).contains(x, y))
+                return { Kind::HelpPrint };
+            return { area.contains(x, y) ? Kind::HelpText : Kind::None };
+        }
+        if (panel_ == Panel::Guide)
+        {
+            for (const Bar bar : { Bar::Guide, Bar::Chapters })
+            {
+                if (isOn(bar))
+                    return on(bar);
+            }
+            for (int button = 0; button < GuideView::ButtonCount; ++button)
+            {
+                const bool isThere = static_cast<GuideView::Button>(button) != GuideView::Button::Back || guideView_.canGoBack();
+                if (isThere && GuideView::buttonArea(area, static_cast<GuideView::Button>(button)).contains(x, y))
+                    return { Kind::GuideButton, button };
+            }
+            if (const std::optional<int> chapter = guideView_.chapterAt(x, y))
+                return { Kind::Chapter, *chapter };
+            if (const std::optional<int> link = guideView_.linkAt(x, y))
+                return { Kind::Link, *link };
+            return { area.contains(x, y) ? Kind::Guide : Kind::None };
+        }
+        if (panel_ == Panel::Graph)
+        {
             for (int button = 0; button < GraphView::ButtonCount; ++button)
             {
                 if (GraphView::buttonArea(area, static_cast<GraphView::Button>(button)).contains(x, y))
@@ -632,7 +768,11 @@ namespace
         {
             drawHelp(area);
         }
-        else if (graphShown_)
+        else if (panel_ == Panel::Guide)
+        {
+            drawGuide(area);
+        }
+        else if (panel_ == Panel::Graph)
         {
             const bool isOverButton = hovered_.kind == Target::Kind::GraphButton;
             const auto button = isOverButton ? std::optional(static_cast<GraphView::Button>(hovered_.index)) : std::nullopt;
@@ -962,30 +1102,48 @@ namespace
             canvas_->text(widen(options[i].text), { row.x + 10.0f, row.y, 90.0f, row.height }, { .size = 14.0f, .colour = NameColour, .font = Font::Digits });
             canvas_->text(widen(options[i].help), { row.x + 108.0f, row.y, row.width - 122.0f, row.height }, { .size = 14.0f, .colour = MessageColour, .font = Font::Digits });
         }
-        if (count > shown)
-        {
-            const float track = area.height - 8.0f;
-            canvas_->fill({ area.right() - 8.0f, area.y + 4.0f + track * firstOption_ / count, 4.0f, track * shown / count }, PopupBorder, 2.0f);
-        }
+        drawScrollBar(layout, Bar::Options);
+    }
+
+    void Window::drawScrollBar(const Layout& layout, Bar bar)
+    {
+        scrollBar(layout, bar).draw(*canvas_, hovered_ == Target{ Target::Kind::ScrollBar, static_cast<int>(bar) });
     }
 
     void Window::drawHelp(const Layout& layout)
     {
         const Area area = lowerArea(layout);
         canvas_->fill(area, DisplayBackground, 8.0f);
-        const Area inner = area.inset(18.0f, 10.0f);
+        const Area inner = area.inset(18.0f, HelpPadding);
         const Style style{ .size = 14.0f, .colour = MessageColour, .font = Font::Digits };
-        helpShown_ = static_cast<std::size_t>(std::max(inner.height / HelpLineHeight, 1.0f));
-        const std::size_t last = help_.size() - std::min(helpShown_, help_.size());
-        helpTop_ = std::min(helpTop_, last);
-        for (std::size_t i = helpTop_; i < std::min(helpTop_ + helpShown_, help_.size()); ++i)
+        const int count = static_cast<int>(help_.size());
+        const int shown = helpLines(layout);
+        helpTop_ = std::clamp(helpTop_, 0, std::max(count - shown, 0));
+        for (int i = helpTop_; i < std::min(helpTop_ + shown, count); ++i)
             canvas_->text(help_[i], { inner.x, inner.y + (i - helpTop_) * HelpLineHeight, inner.width, HelpLineHeight }, style);
+        const bool isHovered = hovered_.kind == Target::Kind::HelpPrint;
+        canvas_->fill(helpPrintArea(layout), isHovered ? brighter(OtherPage) : OtherPage, 5.0f);
+        canvas_->text(L"Print", helpPrintArea(layout), { .size = 12.5f, .colour = QuietColour, .align = Align::Centre });
+        drawScrollBar(layout, Bar::Help);
+    }
 
-        if (last > 0)
+    void Window::drawGuide(const Layout& layout)
+    {
+        GuideView::Hovered hovered;
+        switch (hovered_.kind)
         {
-            const float total = static_cast<float>(help_.size());
-            canvas_->fill({ area.right() - 10.0f, inner.y + inner.height * helpTop_ / total, 4.0f, inner.height * helpShown_ / total }, PopupBorder, 2.0f);
+        case Target::Kind::GuideButton: hovered.button = static_cast<GuideView::Button>(hovered_.index); break;
+        case Target::Kind::Chapter:     hovered.chapter = hovered_.index; break;
+        case Target::Kind::ScrollBar:
+            if (hovered_.index == static_cast<int>(Bar::Guide))
+                hovered.bar = GuideView::Bar::Text;
+            else if (hovered_.index == static_cast<int>(Bar::Chapters))
+                hovered.bar = GuideView::Bar::Chapters;
+            break;
+        default:
+            break;
         }
+        guideView_.draw(*canvas_, lowerArea(layout), hovered);
     }
 
     // What the key under the mouse does, after a moment.
@@ -1042,6 +1200,12 @@ namespace
     {
         const Layout area = layout();
         const Canvas::Position place{ x / area.scale, y / area.scale };
+        mouse_ = { x, y };
+        if (pressed_.kind == Target::Kind::ScrollBar)
+        {
+            dragScrollBar(place.y);
+            return;
+        }
         if (pressed_.kind == Target::Kind::Graph)
         {
             constexpr float SmallestDrag = 4.0f;  // anything less is a click
@@ -1084,6 +1248,14 @@ namespace
         const float scale = layout().scale;
         dragFrom_ = { x / scale, y / scale };
         dragging_ = false;
+        if (pressed_.kind == Target::Kind::ScrollBar)
+        {
+            // Beside the thumb, a click brings the middle of it there.
+            const Area thumb = scrollBar(layout(), static_cast<Bar>(pressed_.index)).thumb();
+            const bool isOnThumb = thumb.contains(dragFrom_.x, dragFrom_.y);
+            grabbedAt_ = isOnThumb ? dragFrom_.y - thumb.y : thumb.height / 2.0f;
+            dragScrollBar(dragFrom_.y);
+        }
         if (pressed_.kind == Target::Kind::Input)
         {
             const float column = (x / layout().scale - inputLeft_ + inputScroll_) / digitWidth_;
@@ -1112,21 +1284,55 @@ namespace
 
     void Window::mouseWheel(float notches)
     {
-        constexpr int LinesPerNotch = 3;
+        constexpr float LinesPerNotch = 3.0f;
         constexpr float ZoomPerNotch = 0.8f;
-        const int lines = static_cast<int>(notches) * LinesPerNotch;
+        const auto wholeLines = [&]
+        {
+            // A touchpad turns it by much less than a notch at a time.
+            linesToTurn_ += notches * LinesPerNotch;
+            const int lines = static_cast<int>(linesToTurn_);
+            linesToTurn_ -= lines;
+            return lines;
+        };
         if (const int hidden = static_cast<int>(input_.completion().options.size()) - optionsShown(); hidden > 0)
         {
-            firstOption_ = std::clamp(firstOption_ - lines, 0, hidden);
+            firstOption_ = std::clamp(firstOption_ - wholeLines(), 0, hidden);
         }
-        else if (help_.empty() && graphShown_)
+        else if (!help_.empty())
+        {
+            scrollHelp(-wholeLines());
+        }
+        else if (panel_ == Panel::Graph)
         {
             graphView_.zoom(std::pow(ZoomPerNotch, notches));
             graphMoved();
         }
-        else
+        else if (panel_ == Panel::Guide)
         {
-            scrollHelp(-lines);
+            const bool isOnChapters = hovered_.kind == Target::Kind::Chapter || hovered_ == Target{ Target::Kind::ScrollBar, static_cast<int>(Bar::Chapters) };
+            guideView_.scrollBy(isOnChapters ? GuideView::Bar::Chapters : GuideView::Bar::Text, -notches * LinesPerNotch * GuideLayout::LineHeight);
+        }
+        pointAgain();
+        redraw();
+    }
+
+    // After scrolling there is something else under the mouse.
+    void Window::pointAgain()
+    {
+        if (pressed_.kind == Target::Kind::None && hovered_.kind != Target::Kind::Graph)
+            mouseMoved(mouse_.x, mouse_.y);
+    }
+
+    void Window::dragScrollBar(float y)
+    {
+        const Bar bar = static_cast<Bar>(pressed_.index);
+        const float top = scrollBar(layout(), bar).topFor(y - grabbedAt_);
+        switch (bar)
+        {
+        case Bar::Options:  firstOption_ = static_cast<int>(std::lround(top)); break;
+        case Bar::Help:     helpTop_ = static_cast<int>(std::lround(top)); break;
+        case Bar::Guide:    guideView_.scrollTo(GuideView::Bar::Text, top); break;
+        case Bar::Chapters: guideView_.scrollTo(GuideView::Bar::Chapters, top); break;
         }
         redraw();
     }
@@ -1137,7 +1343,7 @@ namespace
         {
         case Target::Kind::Page:
             closeHelp();
-            closeGraph();
+            showKeys();
             keypad_.cancelShift();
             runLine(target.index == 1 ? "financial" : "scientific");
             break;
@@ -1150,12 +1356,12 @@ namespace
                 closeHelp();
             if (command == "plot")
             {
-                closeGraph();  // the letter of the program is on the keys
+                showKeys();  // the letter of the program is on them
                 press({ { Buttons[target.index].label, command }, {}, {} });
             }
-            else if (command == "graph" && graphShown_ && !isOpen)
+            else if (!isOpen && ((command == "graph" && panel_ == Panel::Graph) || (command == "guide" && panel_ == Panel::Guide)))
             {
-                closeGraph();
+                showKeys();
             }
             else if (command != "help" || !isOpen)
             {
@@ -1167,7 +1373,7 @@ namespace
             if (const std::optional<double> x = graphView_.pointed())
             {
                 runLine(std::format("{}", *x));
-                if (message_.empty() && graphShown_)
+                if (message_.empty() && panel_ == Panel::Graph)
                     message_ = std::format("{} is in X. With another point in Y, solve and area can use the two.", session_.calculator().format(*x));
             }
             break;
@@ -1177,12 +1383,30 @@ namespace
             case GraphView::Button::ZoomOut: graphView_.zoom(1.5); break;
             case GraphView::Button::ZoomIn:  graphView_.zoom(1.0 / 1.5); break;
             case GraphView::Button::Reset:   graphView_.reset(); break;
-            case GraphView::Button::Close:   closeGraph(); break;
+            case GraphView::Button::Close:   showKeys(); break;
             }
             graphMoved();
             break;
+        case Target::Kind::GuideButton:
+            switch (static_cast<GuideView::Button>(target.index))
+            {
+            case GuideView::Button::Keys:  showKeys(); break;
+            case GuideView::Button::Print: print(); break;
+            case GuideView::Button::Back:  guideView_.goBack(); break;
+            }
+            break;
+        case Target::Kind::Chapter:
+            guideView_.goToChapter(target.index);
+            break;
+        case Target::Kind::Link:
+            if (const std::optional<std::wstring> address = guideView_.follow(target.index))
+                openAddress(*address);
+            break;
         case Target::Kind::HelpText:
             closeHelp();
+            break;
+        case Target::Kind::HelpPrint:
+            print();
             break;
         case Target::Kind::Option:
             message_.clear();
@@ -1217,6 +1441,12 @@ namespace
             case 'Z':
                 undo();
                 return true;
+            case 'P':
+                if (help_.empty() && panel_ != Panel::Guide)
+                    break;
+                print();
+                redraw();
+                return true;
             case VK_TAB:
                 activate({ Target::Kind::Page, keypad_.page() == Keypad::Page::Scientific ? 1 : 0 });
                 redraw();
@@ -1225,7 +1455,7 @@ namespace
         }
 
         // With nothing typed, these are for the graph.
-        if (graphShown_ && help_.empty() && input_.text().empty())
+        if (panel_ == Panel::Graph && help_.empty() && input_.text().empty())
         {
             const int steps = ctrl ? 10 : 1;
             switch (code)
@@ -1235,13 +1465,38 @@ namespace
             case VK_PRIOR:  graphView_.zoom(1.0 / 1.5); graphMoved(); return true;
             case VK_NEXT:   graphView_.zoom(1.5); graphMoved(); return true;
             case VK_HOME:   graphView_.reset(); graphMoved(); return true;
-            case VK_ESCAPE: closeGraph(); redraw(); return true;
+            case VK_ESCAPE: showKeys(); redraw(); return true;
+            }
+        }
+
+        // And these for the guide.
+        if (panel_ == Panel::Guide && help_.empty() && input_.text().empty())
+        {
+            const auto scroll = [&](float distance) { guideView_.scrollBy(GuideView::Bar::Text, distance); };
+            const float all = guideView_.bar(GuideView::Bar::Text).total;
+            bool isForGuide = true;
+            switch (code)
+            {
+            case VK_UP:     scroll(-2.0f * GuideLayout::LineHeight); break;
+            case VK_DOWN:   scroll(2.0f * GuideLayout::LineHeight); break;
+            case VK_PRIOR:  scroll(-guideView_.pageHeight()); break;
+            case VK_NEXT:   scroll(guideView_.pageHeight()); break;
+            case VK_HOME:   scroll(-all); break;
+            case VK_END:    scroll(all); break;
+            case VK_ESCAPE: showKeys(); break;
+            default:        isForGuide = false; break;
+            }
+            if (isForGuide)
+            {
+                pointAgain();
+                redraw();
+                return true;
             }
         }
 
         if (!help_.empty())
         {
-            const int page = static_cast<int>(helpShown_) - 1;
+            const int page = helpLines(layout()) - 1;
             const int all = static_cast<int>(help_.size());
             switch (code)
             {
@@ -1418,7 +1673,10 @@ namespace
             PostMessageW(handle_, WM_CLOSE, 0, 0);
             return;
         case Session::Outcome::Kind::OpenWindow:
-            say("The window is open already.");
+            if (outcome.showsGuide)
+                showGuide();
+            else
+                say("The window is open already.");
             return;
         case Session::Outcome::Kind::Text:
         {
@@ -1435,6 +1693,7 @@ namespace
             }
             const std::wstring text = widen(outcome.text);
             help_.clear();
+            helpTitle_ = line == "mem" ? L"CCalc memory" : line == "list" ? L"CCalc program" : L"CCalc commands";
             helpTop_ = 0;
             for (std::size_t begin = text.starts_with(L'\n'); begin < text.size();)
             {
@@ -1446,7 +1705,8 @@ namespace
             return;
         }
         case Session::Outcome::Kind::Program:
-            closeGraph();
+            if (panel_ == Panel::Graph)
+                showKeys();
             break;
         default:
             break;
@@ -1534,8 +1794,8 @@ namespace
 
     void Window::scrollHelp(int lines)
     {
-        // drawHelp() keeps it from going past the end.
-        helpTop_ = static_cast<std::size_t>(std::max(static_cast<int>(helpTop_) + lines, 0));
+        const int last = std::max(static_cast<int>(help_.size()) - helpLines(layout()), 0);
+        helpTop_ = std::clamp(helpTop_ + lines, 0, last);
         redraw();
     }
 
@@ -1547,22 +1807,73 @@ namespace
         message_.clear();  // it says how to close the help
     }
 
+    // Prints the help if it is open, and otherwise the guide.
+    void Window::print()
+    {
+        const bool isHelp = !help_.empty();
+        isError_ = false;
+        message_ = isHelp ? "" : "In the print dialog, Selection is the chapter that you are reading.";
+        redraw();
+        try
+        {
+            const ComLibrary com;
+            std::optional<Printer> printer = Printer::choose(handle_, !isHelp);
+            message_ = "Nothing was printed.";
+            if (!printer)
+                return;
+            SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+            const bool isChapter = printer->extent() == Printer::Extent::Selection;
+            const GuidePages pages(isHelp ? Guide::ofLines(helpTitle_, help_) : guideView_.guide(), printer->page(),
+                isChapter ? std::optional(guideView_.openChapter()) : std::nullopt);
+            const std::size_t printed = pages.print(*printer);
+            if (printed > 0)
+                message_ = std::format("{} page{} went to {}.", printed, printed == 1 ? "" : "s", narrow(printer->name()));
+            else if (printer->extent() == Printer::Extent::Pages)
+                message_ += std::format(" There are {} pages.", pages.count());
+        }
+        catch (const std::runtime_error& error)
+        {
+            isError_ = true;
+            message_ = error.what() + std::string(".");
+        }
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    }
+
     // After graph it is as the user left it, and otherwise as it was plotted.
     void Window::showGraph(bool isNew)
     {
         const Graph& graph = *session_.calculator().graph();
         if (isNew || !graphView_.isCurrent(graph))
             graphView_.show(graph);
-        graphShown_ = true;
+        panel_ = Panel::Graph;
         closeHelp();
         message_ = "Click a point to put its x on the stack. Drag to move, turn the wheel to zoom.";
     }
 
-    void Window::closeGraph()
+    // It starts where the user left it.
+    void Window::showGuide()
     {
-        if (!graphShown_)
+        panel_ = Panel::Guide;
+        graphView_.stopPointing();
+        closeHelp();
+        guideView_.arrange(*canvas_, lowerArea(layout()));
+        message_ = "You can type here to try the examples. Esc goes back to the keys.";
+    }
+
+    // Opens a page of the web in the user's browser.
+    void Window::openAddress(const std::wstring& address)
+    {
+        const ComLibrary com;
+        const HINSTANCE result = ShellExecuteW(handle_, L"open", address.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        isError_ = reinterpret_cast<INT_PTR>(result) <= 32;
+        message_ = isError_ ? "Windows could not open that page." : "That page opens in your browser.";
+    }
+
+    void Window::showKeys()
+    {
+        if (panel_ == Panel::Keys)
             return;
-        graphShown_ = false;
+        panel_ = Panel::Keys;
         graphView_.stopPointing();
         message_.clear();
     }
@@ -1580,7 +1891,7 @@ namespace
         KillTimer(handle_, GraphTimer);
         graphTimerSet_ = false;
         Calculator& calculator = session_.calculator();
-        if (!graphShown_ || graphView_.isCurrent(*calculator.graph()))
+        if (panel_ != Panel::Graph || graphView_.isCurrent(*calculator.graph()))
             return;
 
         const std::string message = message_;
@@ -1606,15 +1917,15 @@ namespace
     }
 }
 
-void showWindow(Session& session, InputLine& input, const std::string& message)
+void showWindow(Session& session, InputLine& input, bool startsWithGuide, const std::string& message)
 {
     loadLibraries();
     // Windows would otherwise enlarge the window itself on some screens, which blurs it.
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    Window(session, input, message).run();
+    Window(session, input, message, startsWithGuide).run();
 }
 
-void startWindowAlone()
+void startWindowAlone(bool startsWithGuide)
 {
     loadLibraries();  // to find out here, where there is a console to say so
 
@@ -1627,7 +1938,7 @@ void startWindowAlone()
     }
     path.resize(length);
 
-    std::wstring commandLine = L'"' + path + L"\" ui";
+    std::wstring commandLine = L'"' + path + (startsWithGuide ? L"\" guide" : L"\" ui");
     STARTUPINFOW startup{ sizeof(startup) };
     PROCESS_INFORMATION process{};
     if (!CreateProcessW(path.c_str(), commandLine.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS,

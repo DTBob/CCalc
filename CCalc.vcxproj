@@ -81,8 +81,8 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
-      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
+      <AdditionalDependencies>comdlg32.lib;d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>comdlg32.dll;d2d1.dll;dwmapi.dll;dwrite.dll;gdi32.dll;ole32.dll;shell32.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -104,8 +104,8 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
-      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
+      <AdditionalDependencies>comdlg32.lib;d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>comdlg32.dll;d2d1.dll;dwmapi.dll;dwrite.dll;gdi32.dll;ole32.dll;shell32.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -123,8 +123,8 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
-      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
+      <AdditionalDependencies>comdlg32.lib;d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>comdlg32.dll;d2d1.dll;dwmapi.dll;dwrite.dll;gdi32.dll;ole32.dll;shell32.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -146,8 +146,8 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
-      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
-      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
+      <AdditionalDependencies>comdlg32.lib;d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;gdi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>comdlg32.dll;d2d1.dll;dwmapi.dll;dwrite.dll;gdi32.dll;ole32.dll;shell32.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -163,6 +163,10 @@
     <ClCompile Include="Finance.cpp" />
     <ClCompile Include="Graph.cpp" />
     <ClCompile Include="GraphView.cpp" />
+    <ClCompile Include="Guide.cpp" />
+    <ClCompile Include="GuideLayout.cpp" />
+    <ClCompile Include="GuidePages.cpp" />
+    <ClCompile Include="GuideView.cpp" />
     <ClCompile Include="InputLine.cpp" />
     <ClCompile Include="Keypad.cpp" />
     <ClCompile Include="LineEditor.cpp" />
@@ -171,7 +175,9 @@
     <ClCompile Include="MemoryFile.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Numerics.cpp" />
+    <ClCompile Include="Printer.cpp" />
     <ClCompile Include="Programs.cpp" />
+    <ClCompile Include="ScrollBar.cpp" />
     <ClCompile Include="Session.cpp" />
     <ClCompile Include="TextGraph.cpp" />
     <ClCompile Include="Window.cpp" />
@@ -183,12 +189,18 @@
     <ClInclude Include="Finance.h" />
     <ClInclude Include="Graph.h" />
     <ClInclude Include="GraphView.h" />
+    <ClInclude Include="Guide.h" />
+    <ClInclude Include="GuideLayout.h" />
+    <ClInclude Include="GuidePages.h" />
+    <ClInclude Include="GuideView.h" />
     <ClInclude Include="InputLine.h" />
     <ClInclude Include="Keypad.h" />
     <ClInclude Include="LineEditor.h" />
     <ClInclude Include="Matrix.h" />
     <ClInclude Include="MemoryFile.h" />
     <ClInclude Include="Numerics.h" />
+    <ClInclude Include="Printer.h" />
+    <ClInclude Include="ScrollBar.h" />
     <ClInclude Include="Session.h" />
     <ClInclude Include="TextGraph.h" />
     <ClInclude Include="Window.h" />
@@ -198,6 +210,9 @@
   </ItemGroup>
   <ItemGroup>
     <Image Include="CCalc.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="README.md" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

@@ -20,6 +20,13 @@ public:
     using CalcError::CalcError;
 };
 
+// The user has pressed a key during a step that cannot stop halfway, such as solve.
+class StoppedByKey : public ProgramError
+{
+public:
+    StoppedByKey() : ProgramError("stopped, because a key was pressed") {}
+};
+
 // An error in a program that was run from the prompt. The stack stays as it was then.
 class ProgramFailure : public CalcError
 {

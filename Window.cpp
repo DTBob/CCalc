@@ -319,6 +319,7 @@ namespace
         // the last pause.
         Calculator::Listener listenerBefore_;
         bool running_ = false;
+        bool stopAsked_ = false;  // with a key or a click
         bool closeWanted_ = false;
         std::vector<Calculator::Entry> stackToShow_;
         Clock::time_point started_;
@@ -511,7 +512,10 @@ namespace
                 mouseMoved(-1.0f, -1.0f);
             return 0;
         case WM_LBUTTONDOWN:
-            mousePressed(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
+            if (running_)
+                stopAsked_ = true;
+            else
+                mousePressed(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
             return 0;
         case WM_LBUTTONUP:
             mouseMoved(static_cast<float>(GET_X_LPARAM(lParam)), static_cast<float>(GET_Y_LPARAM(lParam)));
@@ -536,13 +540,18 @@ namespace
             }
             break;
         }
-        case WM_KEYDOWN:
-            if (keyPressed(static_cast<unsigned>(wParam)))
-                return 0;
-            break;
         case WM_SYSKEYDOWN:
-            // F10 would open the menu, which this window does not have.
-            if (wParam == VK_F10 && keyPressed(VK_F10))
+            // F10 is a key like any other here. It would open the menu, which this window does not have.
+            if (wParam != VK_F10)
+                break;
+            [[fallthrough]];
+        case WM_KEYDOWN:
+            if (running_)
+            {
+                stopAsked_ = stopAsked_ || (wParam != VK_SHIFT && wParam != VK_CONTROL);
+                return 0;
+            }
+            if (keyPressed(static_cast<unsigned>(wParam)))
                 return 0;
             break;
         case WM_SYSCOMMAND:
@@ -559,7 +568,7 @@ namespace
             break;
         case WM_CHAR:
             // Enter, Tab and the like have been handled as keys.
-            if (wParam >= L' ' && wParam != 127)
+            if (wParam >= L' ' && wParam != 127 && !running_)
             {
                 closeHelp();
                 edit({ .character = static_cast<wchar_t>(wParam) });
@@ -978,10 +987,17 @@ namespace
         canvas_->clip(area);
         if (line.empty() && hint.empty())
             canvas_->text(L"Type here, or use the keys", area, { .size = 17.0f, .colour = HintColour, .font = Font::Digits });
+        // Only what can be seen, as a line that was pasted can be very long.
+        const std::size_t firstShown = static_cast<std::size_t>(inputScroll_ / digitWidth_);
+        const std::size_t lastShown = firstShown + static_cast<std::size_t>(std::max(area.width, 0.0f) / digitWidth_) + 2;
         for (const InputLine::Span& span : input_.highlights())
         {
-            const Area place{ inputLeft_ - inputScroll_ + span.begin * digitWidth_, row.y, (span.length + 1) * digitWidth_, row.height };
-            canvas_->text(widen(line.substr(span.begin, span.length)), place, { .size = 17.0f, .colour = colourOf(span.colour), .font = Font::Digits });
+            const std::size_t begin = std::max(span.begin, firstShown);
+            const std::size_t end = std::min(span.begin + span.length, lastShown);
+            if (begin >= end)
+                continue;
+            const Area place{ inputLeft_ - inputScroll_ + begin * digitWidth_, row.y, (end - begin + 1) * digitWidth_, row.height };
+            canvas_->text(widen(line.substr(begin, end - begin)), place, { .size = 17.0f, .colour = colourOf(span.colour), .font = Font::Digits });
         }
         if (caretVisible_)
             canvas_->fill({ inputLeft_ - inputScroll_ + caret, row.y + 10.0f, 1.5f, row.height - 20.0f }, White);
@@ -1149,7 +1165,7 @@ namespace
     // What the key under the mouse does, after a moment.
     void Window::drawTip(const Layout& layout)
     {
-        if (!showTip_ || hovered_.kind != Target::Kind::Key || !help_.empty() || optionsShown() > 0)
+        if (!showTip_ || hovered_.kind != Target::Kind::Key || panel_ != Panel::Keys || !help_.empty() || optionsShown() > 0)
             return;
 
         struct Line
@@ -1590,12 +1606,12 @@ namespace
     // the user wants to stop it, with any key or click, or by closing the window.
     bool Window::look()
     {
-        bool stop = false;
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE))
         {
             const UINT kind = message.message;
-            if (updatingGraph_ && (kind == WM_KEYDOWN || kind == WM_LBUTTONDOWN || kind == WM_LBUTTONUP))
+            const bool isKey = kind == WM_KEYDOWN || (kind == WM_SYSKEYDOWN && message.wParam == VK_F10);
+            if (updatingGraph_ && (isKey || kind == WM_LBUTTONDOWN || kind == WM_LBUTTONUP))
             {
                 // This goes first. It stays in the queue, and then the graph is updated after all.
                 graphMoved();
@@ -1603,15 +1619,11 @@ namespace
             }
             if (!PeekMessageW(&message, nullptr, kind, kind, PM_REMOVE))
                 break;
-            const bool isShift = message.wParam == VK_SHIFT || message.wParam == VK_CONTROL;
-            if (kind == WM_KEYDOWN || kind == WM_LBUTTONDOWN)
-                stop = stop || kind == WM_LBUTTONDOWN || !isShift;
-            else
-                DispatchMessageW(&message);
+            DispatchMessageW(&message);
         }
         if (updatingGraph_ && (graphTimerSet_ || Clock::now() - started_ > LongestGraphUpdate))
             return true;
-        return stop || closeWanted_;
+        return std::exchange(stopAsked_, false) || closeWanted_;
     }
 
     bool Window::stopWanted()
@@ -1647,6 +1659,7 @@ namespace
         isError_ = false;
         stackToShow_ = session_.calculator().stack();
         started_ = Clock::now();
+        stopAsked_ = false;
         running_ = true;
     }
 

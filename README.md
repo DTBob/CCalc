@@ -706,7 +706,7 @@ DEG> 5 gsb a
    X:                     23   5 gsb a
 ```
 
-After the number of each line comes the code of its keys, as the HP-15C shows it. `42,21,11` is the key in row 4, column 2, then the one in row 2, column 1, and then the one in row 1, column 1: `f` LBL A. A digit is just itself. Commands that the HP-15C does not have show no code.
+After the number of each line comes the code of its keys, as the HP-15C shows it. `42,21,11` is the key in row 4, column 2, then the one in row 2, column 1, and then the one in row 1, column 1: `f` LBL A. A digit is just itself. Commands that the HP-15C does not have show no code. Enter after a number adds an `enter` line as well, as the ENTER key would. To put a point into a number that is there already, type `.` and Enter, which adds only the point.
 
 These commands move through the lines and change them, in program mode or out of it, apart from `del`:
 

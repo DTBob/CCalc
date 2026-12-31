@@ -307,14 +307,13 @@ bool Calculator::runMatrixFunction(int number, const std::string& origin)
     case 8:
     {
         const Value x = top();
-        if (x.isMatrix())
-        {
-            const Matrix& matrix = sizedMatrix(x.matrix());
-            popValue();
-            push(number == 7 ? rowNorm(matrix) : frobeniusNorm(matrix), origin);
-        }
+        if (!x.isMatrix())
+            return false;
+        const Matrix& matrix = sizedMatrix(x.matrix());
+        popValue();
+        push(number == 7 ? rowNorm(matrix) : frobeniusNorm(matrix), origin);
         state_.lastX = x;
-        return x.isMatrix();
+        break;
     }
     default:
         pushDeterminant(origin);

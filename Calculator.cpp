@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <format>
 #include <limits>
 #include <numbers>
@@ -32,6 +33,21 @@ namespace
     bool isLetter(char c) { return c >= 'a' && c <= 'z'; }
     bool isSpace(char c) { return c == ' ' || c == '\t'; }
     bool isMatrixLetter(char c) { return c >= 'a' && c <= 'e'; }
+
+    // Reads the number at the start of a text. One that is too close to 0 for a double is 0.
+    std::from_chars_result readNumber(std::string_view text, double& value)
+    {
+        std::from_chars_result result = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (result.ec != std::errc::result_out_of_range)
+            return result;
+        const double nearest = std::strtod(std::string(text.data(), result.ptr).c_str(), nullptr);
+        if (std::abs(nearest) < 1.0)
+        {
+            value = nearest + 0.0;  // not -0
+            result.ec = {};
+        }
+        return result;
+    }
 
     // What test 0 to test 9 are short for, as on the HP-15C.
     constexpr std::string_view NumberedTests[] = { "x!=0?", "x>0?", "x<0?", "x>=0?", "x<=0?", "x=y?", "x!=y?", "x>y?", "x<y?", "x>=y?" };
@@ -777,7 +793,7 @@ std::vector<Calculator::Token> Calculator::split(std::string_view text, Model mo
         if (startsNumber(pos) || (startsWord && line[pos] == '-' && startsNumber(pos + 1)))
         {
             const char* const begin = line.data() + pos;
-            const auto [end, error] = std::from_chars(begin, line.data() + line.size(), token.value);
+            const auto [end, error] = readNumber(line.substr(pos), token.value);
             token.length = end - begin;
 
             if (error == std::errc::result_out_of_range)
@@ -793,7 +809,7 @@ std::vector<Calculator::Token> Calculator::split(std::string_view text, Model mo
                 const std::string_view rest = line.substr(pos);
                 if (rest == "." || rest == "-.")
                     token.kind = Kind::Unfinished;
-                if (rest == "." && mode.isProgramMode)  // a line of its own
+                if (mode.isProgramMode && rest.find_last_not_of(" \t") == 0 && rest.front() == '.')  // a line of its own
                 {
                     token.kind = Kind::Number;
                     token.key = '.';
@@ -1141,7 +1157,8 @@ std::string Calculator::withEnter(const std::string& line) const
     const std::vector<Token> tokens = tokenize(line);
     if (tokens.empty())
         return state_.stack.empty() && !programMode_ ? line : "enter";
-    return tokens.back().kind == Token::Kind::Number ? line + " enter" : line;
+    // A point alone is only a key, to go into a number that is in the program already.
+    return tokens.back().kind == Token::Kind::Number && !tokens.back().key ? line + " enter" : line;
 }
 
 std::vector<Calculator::Suggestion> Calculator::suggestions(std::string_view prefix)
@@ -1261,7 +1278,7 @@ void Calculator::countStep()
     else if (listener_.stopWanted())
     {
         if (!canStop_)
-            throw ProgramError("stopped, because a key was pressed");
+            throw StoppedByKey();
         stopping_ = true;
     }
 }
@@ -1269,7 +1286,6 @@ void Calculator::countStep()
 // Returns false if the step is a test that is not true.
 bool Calculator::run(const Step& step)
 {
-    countStep();
     if (step.key)
     {
         typeKey(step.key);
@@ -1322,8 +1338,11 @@ void Calculator::setTyped()
     const std::string& typed = state_.typed;
     const std::string text = typed.substr(0, typed.find_last_of("0123456789.") + 1);
     double value = 0.0;  // which is what a point alone means
-    if (std::from_chars(text.data(), text.data() + text.size(), value).ec == std::errc::result_out_of_range)
+    if (readNumber(text, value).ec == std::errc::result_out_of_range)
+    {
+        state_.typed.clear();
         throw CalcError(std::format("number out of range: {}", text));
+    }
     top() = Number(value + 0.0, top().number().imag());
 }
 
@@ -2077,6 +2096,7 @@ void Calculator::amortize(const std::string& origin)
 
     double interest = 0.0;
     double principal = 0.0;
+    const Restored stop(canStop_, false);  // a program cannot go on from the middle of this
     for (double payment = 0.0; payment < count; ++payment)
     {
         countStep();
@@ -2480,8 +2500,14 @@ std::vector<std::string> Calculator::restore(const std::map<std::string, std::st
             understood = readLines(text, Model::Scientific, state_.scientific);
         else if (name == "program 12c")
             understood = readLines(text, Model::Financial, state_.financial);
-        else if (name.starts_with(ProgramItem) && name.size() == ProgramItem.size() + 1)
-            understood = readProgram(text, Model::Scientific, oldPrograms[name.back()]);  // from CCalc 1.3 or earlier
+        else if (name.starts_with(ProgramItem) && name.size() == ProgramItem.size() + 1 && (isLetter(name.back()) || isDigit(name.back())))
+        {
+            // From CCalc 1.3 or earlier.
+            Lines lines;
+            understood = readProgram(text, Model::Scientific, lines);
+            if (understood)
+                oldPrograms[name.back()] = std::move(lines);
+        }
         if (!understood)
             unknown.push_back(item);
     }

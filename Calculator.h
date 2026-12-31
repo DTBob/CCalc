@@ -185,8 +185,8 @@ public:
     // In complex mode, -1 sqrt has an answer. Otherwise every number on the stack is real.
     bool complexMode() const { return state_.complexMode; }
 
-    // The line where the last line of input left a program waiting, or 0.
-    std::size_t stoppedAt() const { return stoppedAt_; }
+    // The line where the last line of input left a program waiting for r/s, or 0.
+    std::size_t stoppedAt() const;
 
     // The line of the program that sst has just run. What came after sst may have changed the
     // program, so this has the step as well.
@@ -561,12 +561,12 @@ private:
     bool solve(const Argument& label, const std::string& origin);
     void integrateProgram(const Argument& label, const std::string& origin);
 
-    // A program in the graph. It runs on a calculator of its own, which has the registers and
-    // the settings as they were. So it always gives the same curve, and changes nothing else.
+    // A program in the graph, with a calculator that has the registers and the settings as they
+    // were. It starts with those at every point, on a copy, so it always gives the same curve.
     struct PlottedProgram
     {
         std::size_t line;
-        std::shared_ptr<Calculator> calculator;
+        std::shared_ptr<const Calculator> calculator;
     };
     Function functionOf(const PlottedProgram& program, std::string& failure) const;
     void plot(const Argument& label, bool isNew);
@@ -606,6 +606,7 @@ private:
     bool reportLoan_ = false;
     bool reportCashFlow_ = false;
     std::size_t stoppedAt_ = 0;
+    std::size_t stoppedPosition_ = 0;  // where r/s goes on from there
     std::optional<SteppedLine> steppedOver_;
     std::size_t linesAdded_ = 0;
     std::string programNote_;

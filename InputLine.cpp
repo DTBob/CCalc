@@ -121,9 +121,10 @@ void InputLine::paste(std::wstring_view text)
 {
     // A copied cell of a spreadsheet ends with a new line.
     text = text.substr(0, text.find_last_not_of(L" \t\r\n") + 1);
-    for (const wchar_t character : text)
-        insert(character < L' ' ? ' ' : toAscii(character));
-    closeCompletion();
+    std::string typed(text.size(), ' ');
+    std::ranges::transform(text, typed.begin(), [](wchar_t character) { return character < L' ' ? ' ' : toAscii(character); });
+    line_.insert(cursor_, typed);
+    moveTo(cursor_ + typed.size());
 }
 
 // Puts a command in the line at the cursor, with a space on either side if needed.

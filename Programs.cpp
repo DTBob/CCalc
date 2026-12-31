@@ -359,7 +359,7 @@ void Calculator::stepForward()
             steppedOver_ = { line, (*lines)[line - 1] };
     };
     const Restored stop(canStop_, true);
-    stopping_ = false;
+    const Restored asked(stopping_, false);
     try
     {
         runLines(place, true);
@@ -444,12 +444,27 @@ bool Calculator::runLines(ProgramMemory& place, bool single)
         }
         else
         {
-            const bool skipsOne = !run(step);
+            // Stops before a step that may take long, such as solve, and not after it. But r/s
+            // could not go on from the middle of a number.
+            countStep();
+            const bool isInNumber = !state_.typed.empty() && (step.key || isA<Command::ChangeSign>(step));
+            if (stopping_ && !isInNumber)
+                return false;
+            bool skipsOne = false;
+            try
+            {
+                skipsOne = !run(step);
+            }
+            catch (const StoppedByKey&)
+            {
+                if (!canStop_ || single)
+                    throw;
+                stopping_ = true;  // r/s does the whole step again
+                return false;
+            }
             place.position = std::min(line_ + (skipsOne ? 2 : 1), lines.size() + 1);
         }
-        if (stopping_)
-            return false;
-    } while (!single);
+    } while (!single && (!stopping_ || !state_.typed.empty()));
     return false;
 }
 
@@ -481,7 +496,7 @@ void Calculator::runFromPrompt(const std::string& command)
     };
 
     const Restored stop(canStop_, true);
-    stopping_ = false;
+    const Restored asked(stopping_, false);
     stoppedAt_ = 0;  // an earlier command on the same line may have stopped
     bool ended = false;
     try
@@ -501,7 +516,16 @@ void Calculator::runFromPrompt(const std::string& command)
     }
     mark();
     if (!ended)
-        stoppedAt_ = line_;
+    {
+        stoppedAt_ = line_ == 0 ? place.lines->size() : line_;  // the end counts as a line
+        stoppedPosition_ = place.position;
+    }
+}
+
+// Something after it on the same line, such as gto or p/r, may have changed what r/s does.
+std::size_t Calculator::stoppedAt() const
+{
+    return !programMode_ && memory().position == stoppedPosition_ ? stoppedAt_ : 0;
 }
 
 void Calculator::callProgram(const Argument& label)
@@ -520,7 +544,7 @@ void Calculator::pause()
     if (listener_.pause())
     {
         if (!canStop_)
-            throw ProgramError("stopped, because a key was pressed");
+            throw StoppedByKey();
         stopping_ = true;
     }
 }
@@ -637,15 +661,21 @@ void Calculator::integrateProgram(const Argument& label, const std::string& orig
 // for that goes into failure.
 Function Calculator::functionOf(const PlottedProgram& program, std::string& failure) const
 {
-    Calculator& calculator = *program.calculator;
-    calculator.listener_ = { listener_.stopWanted };  // a pse does not pause at every point
-    calculator.steps_ = 0;
-    calculator.deadline_ = deadline_;
-    return [&calculator, &failure, line = program.line](double x)
+    const auto calculator = std::make_shared<Calculator>(*program.calculator);
+    calculator->listener_ = { listener_.stopWanted };  // a pse does not pause at every point
+    calculator->steps_ = 0;
+    calculator->deadline_ = deadline_;
+    return [calculator, start = program.calculator, &failure, line = program.line](double x)
     {
+        // Whatever the program did at the last point does not count for this one.
+        calculator->state_ = start->state_;
+        calculator->angleMode_ = start->angleMode_;
+        calculator->display_ = start->display_;
+        calculator->dayFirst_ = start->dayFirst_;
+        calculator->userMode_ = start->userMode_;
         try
         {
-            return calculator.valueOfProgram(line, x);
+            return calculator->valueOfProgram(line, x);
         }
         catch (const ProgramError&)
         {
@@ -684,9 +714,12 @@ void Calculator::plot(const Argument& label, bool isNew)
         programs = plotted_;
     }
 
-    PlottedProgram program{ find(label, memory().position), std::make_shared<Calculator>(*this) };
-    program.calculator->graph_.reset();
-    program.calculator->plotted_.clear();
+    const auto calculator = std::make_shared<Calculator>(*this);
+    calculator->graph_.reset();
+    calculator->plotted_.clear();
+    calculator->state_.stack.clear();
+    calculator->undo_ = {};
+    PlottedProgram program{ find(label, memory().position), calculator };
 
     std::string failure;
     const Function f = functionOf(program, failure);

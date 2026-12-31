@@ -1,16 +1,14 @@
-#include "Calculator.h"
-#include "Numerics.h"
+#include "Command.h"
 
 #include <algorithm>
-#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <concepts>
-#include <cstdint>
 #include <format>
 #include <limits>
 #include <numbers>
+#include <optional>
+#include <random>
 #include <system_error>
 #include <utility>
 #include <variant>
@@ -28,23 +26,15 @@ namespace
 #else
     constexpr std::chrono::seconds MaxTime{ 5 };
 #endif
-    constexpr int MaxDepth = 100;  // of programs running other programs
     constexpr std::size_t MaxStack = 100'000;
-
-    // Something wrong with how a program runs, such as never finishing. Unlike other
-    // errors, solve does not work around it.
-    class ProgramError : public CalcError
-    {
-    public:
-        using CalcError::CalcError;
-    };
 
     bool isDigit(char c) { return c >= '0' && c <= '9'; }
     bool isLetter(char c) { return c >= 'a' && c <= 'z'; }
     bool isSpace(char c) { return c == ' ' || c == '\t'; }
+    bool isMatrixLetter(char c) { return c >= 'a' && c <= 'e'; }
 
-    // The name of a register, from its place in the array of them.
-    char registerName(std::size_t index) { return static_cast<char>(index < 10 ? '0' + index : 'a' + (index - 10)); }
+    // What test 0 to test 9 are short for, as on the HP-15C.
+    constexpr std::string_view NumberedTests[] = { "x!=0?", "x>0?", "x<0?", "x>=0?", "x<=0?", "x=y?", "x!=y?", "x>y?", "x<y?", "x>=y?" };
 
     // The values that n, i%, pv, pmt and fv store or work out.
     struct FinancialValue
@@ -62,43 +52,10 @@ namespace
         { "fv", "fv", &Loan::fv, solveFutureValue },
     };
 
-    // As the argument of a command, they are A, B and so on. Typed letters are never capitals.
-    const FinancialValue* financialValue(char argument)
-    {
-        const std::size_t index = argument - 'A';
-        return argument >= 'A' && index < std::size(FinancialValues) ? &FinancialValues[index] : nullptr;
-    }
-
-    std::string argumentName(char argument)
-    {
-        const FinancialValue* const financial = financialValue(argument);
-        return financial ? std::string(financial->longName) : std::string(1, argument);
-    }
-
-    bool isStartOfLongName(std::string_view word)
-    {
-        return std::ranges::any_of(FinancialValues, [&](const FinancialValue& financial) { return financial.longName.starts_with(word); });
-    }
-
     // To 15 significant digits, which is as many as a double can be relied on for.
     std::string formatNumber(double value)
     {
         return std::format("{:.15g}", value);
-    }
-
-    // Without spaces, so that 3+4i stands out as one number among others.
-    std::string formatNumber(Number value)
-    {
-        if (value.imag() == 0.0)
-            return formatNumber(value.real());
-        return std::format("{}{}{}i", formatNumber(value.real()), value.imag() < 0.0 ? "" : "+", formatNumber(value.imag()));
-    }
-
-    double requireReal(Number value)
-    {
-        if (value.imag() != 0.0)
-            throw CalcError("does not work with complex numbers");
-        return value.real();
     }
 
     // A number in decimal, to 15 digits: d.dddd times 10 to the exponent. Rounding is
@@ -262,6 +219,34 @@ namespace
     {
         if (x < 0.0 || y < 0.0 || x != std::floor(x) || y != std::floor(y))
             throw CalcError("needs whole numbers that are not negative");
+    }
+
+    // p/r, scientific and financial change what the rest of a line means.
+    struct Mode
+    {
+        Calculator::Model model;
+        bool isProgramMode;
+
+        void follow(const Calculator::Token& token)
+        {
+            const std::string_view name = token.command ? token.command->name : std::string_view();
+            if (name == "p/r")
+                isProgramMode = !isProgramMode;
+            if (name != "scientific" && name != "financial")
+                return;
+            const Calculator::Model next = name == "financial" ? Calculator::Model::Financial : Calculator::Model::Scientific;
+            isProgramMode = isProgramMode && next == model;
+            model = next;
+        }
+    };
+
+    // The names that the memory file has for the matrices, such as "matrix a".
+    std::optional<int> readMatrixName(std::string_view text)
+    {
+        constexpr std::string_view Start = "matrix ";
+        if (!text.starts_with(Start) || text.size() != Start.size() + 1 || !isMatrixLetter(text.back()))
+            return std::nullopt;
+        return text.back() - 'a';
     }
 
     // How many ways there are to pick x things out of y and put them in order.
@@ -442,161 +427,57 @@ namespace
     Number inverseSinh(Number x) { return isBelowMinusI(x) ? -std::conj(std::asinh(x)) : std::asinh(x); }
     Number inverseTanh(Number x) { return isAboveOne(x) ? std::conj(std::atanh(x)) : std::atanh(x); }
 
-    // Puts a variable back to what it was at the end of the block.
-    class Restored
-    {
-    public:
-        explicit Restored(int& variable) : variable_(variable), before_(variable) {}
-        ~Restored() { variable_ = before_; }
-        Restored(const Restored&) = delete;
-        Restored& operator=(const Restored&) = delete;
-
-    private:
-        int& variable_;
-        int before_;
-    };
 }
 
-// One entry in the command table. To add a function, add a line to commands().
-struct Calculator::Command
+const Number& Calculator::Value::number() const
 {
-    // What must follow the name, as in "fix 2" and "sto a".
-    enum class Argument { None, Digit, Register, Program };
+    if (isMatrix())
+        throw CalcError("does not work with a matrix");
+    return number_;
+}
 
-    using Unary = double (*)(double x);
-    using Binary = double (*)(double y, double x);  // x is level 1, y is level 2
-    using Dependent = double (*)(const Calculator&, double x);  // depends on a setting or on stored data
-
-    // Functions that also take complex numbers. One lambda with auto parameters can
-    // serve as both. The real one gives NaN where the answer is complex.
-    struct ComplexUnary
-    {
-        double (*real)(double x);
-        Number (*complex)(Number x);
-
-        template <typename Both>
-            requires std::convertible_to<Both, double (*)(double)> && std::convertible_to<Both, Number (*)(Number)>
-        constexpr ComplexUnary(Both both) : real(both), complex(both) {}
-        constexpr ComplexUnary(double (*real)(double), Number (*complex)(Number)) : real(real), complex(complex) {}
-    };
-    struct ComplexBinary
-    {
-        double (*real)(double y, double x);
-        Number (*complex)(Number y, Number x);
-
-        template <typename Both>
-            requires std::convertible_to<Both, double (*)(double, double)> && std::convertible_to<Both, Number (*)(Number, Number)>
-        constexpr ComplexBinary(Both both) : real(both), complex(both) {}
-    };
-    struct Trigonometric
-    {
-        Dependent inAngleMode;
-        ComplexUnary inRadians;  // for complex mode, as on the HP-15C
-    };
-    struct EachPart  // works on the real and imaginary parts separately
-    {
-        Dependent run;
-    };
-    struct ComplexEntry  // gives a complex number, and so turns on complex mode
-    {
-        std::size_t arity;
-        Number (*run)(Number y, Number x);
-    };
-
-    struct Conversion  // turns levels 2 and 1 into two other values, or the parts of a complex number
-    {
-        std::pair<double, double> (*run)(const Calculator&, double y, double x);
-        std::string_view level2;  // what the results are
-        std::string_view level1;
-        Number (*complex)(const Calculator&, Number x);
-        std::string_view parts;  // what the real and imaginary parts of the result are
-    };
-    struct Action  // rearranges the stack, changes a setting or stores something
-    {
-        std::size_t arity;
-        void (*run)(Calculator&);
-    };
-    struct Report  // gives one or more results, each with its own note
-    {
-        std::size_t arity;
-        void (*run)(Calculator&, const std::string& origin);
-    };
-    struct ArgumentAction
-    {
-        Argument argument;
-        std::size_t arity;
-        void (*run)(Calculator&, char argument, const std::string& origin);
-    };
-    struct ProgramStart {};  // inside a program, a place to jump to
-    struct ProgramEnd {};
-    struct Jump {};
-    struct Call {};   // runs a program
-    struct Pause {};  // stops a program, or goes on with it from the prompt
-    struct Test  // the program's next step runs only if this is true
-    {
-        Argument argument;
-        std::size_t arity;
-        bool (*isTrue)(Calculator&, char argument);
-    };
-
-    std::string_view group;
-    std::string_view name;
-    std::string_view alias;
-    std::string_view help;
-    std::variant<double, Unary, Binary, Dependent, ComplexUnary, ComplexBinary, Trigonometric, EachPart, ComplexEntry, Conversion, Action, Report, ArgumentAction, ProgramStart, ProgramEnd, Jump, Call, Pause, Test> operation;  // a double is a constant
-
-    template <typename Kind>
-    bool is() const { return std::holds_alternative<Kind>(operation); }
-
-    std::size_t arity(bool complexMode) const
-    {
-        if (const auto* action = std::get_if<Action>(&operation))
-            return action->arity;
-        if (const auto* report = std::get_if<Report>(&operation))
-            return report->arity;
-        if (const auto* entry = std::get_if<ComplexEntry>(&operation))
-            return entry->arity;
-        if (const auto* action = std::get_if<ArgumentAction>(&operation))
-            return action->arity;
-        if (const auto* test = std::get_if<Test>(&operation))
-            return test->arity;
-        if (is<Conversion>())
-            return complexMode ? 1 : 2;
-        if (is<Binary>() || is<ComplexBinary>())
-            return 2;
-        return is<Unary>() || is<Dependent>() || is<ComplexUnary>() || is<Trigonometric>() || is<EachPart>() ? 1 : 0;
-    }
-
-    Argument argument() const
-    {
-        if (const auto* action = std::get_if<ArgumentAction>(&operation))
-            return action->argument;
-        if (const auto* test = std::get_if<Test>(&operation))
-            return test->argument;
-        return is<ProgramStart>() || is<Jump>() || is<Call>() ? Argument::Program : Argument::None;
-    }
-};
-
-namespace
+std::string formatNumber(const Calculator::Value& value)
 {
-    template <typename Kind>
-    bool isA(const Calculator::Token& token)
-    {
-        return token.command && token.command->is<Kind>();
-    }
+    if (value.isMatrix())
+        return matrixName(value.matrix());
+    const Number number = value.number();
+    if (number.imag() == 0.0)
+        return formatNumber(number.real());
+    return std::format("{}{}{}i", formatNumber(number.real()), number.imag() < 0.0 ? "" : "+", formatNumber(number.imag()));
+}
 
-    // Finds the rtn that ends a program, given where its steps start. A rtn straight
-    // after a test does not end it: it only returns early if the test is true.
-    using TokenIterator = std::vector<Calculator::Token>::const_iterator;
-    TokenIterator endOfProgram(TokenIterator first, TokenIterator last)
+double requireReal(const Calculator::Value& value)
+{
+    const Number number = value.number();
+    if (number.imag() != 0.0)
+        throw CalcError("does not work with complex numbers");
+    return number.real();
+}
+
+std::string matrixName(int matrix)
+{
+    return std::string(1, static_cast<char>('A' + matrix));
+}
+
+std::string argumentName(const Calculator::Argument& argument)
+{
+    using Kind = Calculator::Argument::Kind;
+    const char letter = static_cast<char>('a' + argument.index);
+    switch (argument.kind)
     {
-        for (auto token = first; token != last; ++token)
-        {
-            if (isA<Calculator::Command::ProgramEnd>(*token)
-                && (token == first || !isA<Calculator::Command::Test>(*(token - 1))))
-                return token;
-        }
-        return last;
+    case Kind::Number:     return argument.index < 10 ? std::to_string(argument.index) : std::format(".{}", argument.index - 10);
+    case Kind::Letter:     return std::string(1, letter);
+    case Kind::Indirect:   return "(i)";
+    case Kind::Financial:  return std::string(FinancialValues[argument.index].longName);
+    case Kind::Random:     return "rand";
+    case Kind::Sums:       return "sum+";
+    case Kind::Matrix:     return std::format("matrix {}", letter);
+    case Kind::MatrixSize: return std::format("dim {}", letter);
+    case Kind::Element:    return letter == 'i' ? "yx (i)" : std::format("yx {}", letter);
+    case Kind::Result:     return "result";
+    case Kind::Line:       return std::format("{:02}", argument.index);
+    case Kind::Position:   return std::format("-{:03}", argument.index);
+    default:               return {};
     }
 }
 
@@ -611,19 +492,24 @@ std::span<const Calculator::Command> Calculator::commands()
     using Conversion = Command::Conversion;
     using Report = Command::Report;
     using WithArgument = Command::ArgumentAction;
+    using Advancing = Command::AdvancingAction;
     using Test = Command::Test;
-    using enum Command::Argument;
+    using Manual = Command::Manual;
+    using enum Command::Takes;
+    using enum Command::Next;
+    using Origin = const std::string&;
+    using Arg = const Argument&;
 
     static constexpr Command table[] = {
         { "Arithmetic", "+", "", "y + x", ComplexBinary{ [](auto y, auto x) { return y + x; } } },
         { "Arithmetic", "-", "", "y - x", ComplexBinary{ [](auto y, auto x) { return y - x; } } },
         { "Arithmetic", "*", "", "y * x", ComplexBinary{ [](auto y, auto x) { return y * x; } } },
         { "Arithmetic", "/", "", "y / x", ComplexBinary{ [](auto y, auto x) { return divide(y, x); } } },
-        { "Arithmetic", "%", "", "x percent of y", [](double y, double x) { return y * x / 100.0; } },
-        { "Arithmetic", "delta%", "d%", "percent change, y to x", [](double y, double x) { return divide(x - y, y) * 100.0; } },
-        { "Arithmetic", "total%", "t%", "x as a percent of y", [](double y, double x) { return divide(x, y) * 100.0; } },
+        { "Arithmetic", "%", "", "x percent of y; y stays", Report{ 2, [](Calculator& c, Origin origin) { const double x = c.popReal(); c.push(requireReal(c.top()) * x / 100.0, origin); } } },
+        { "Arithmetic", "delta%", "d%", "% change, y to x; y stays", Report{ 2, [](Calculator& c, Origin origin) { const double x = c.popReal(); const double y = requireReal(c.top()); c.push(divide(x - y, y) * 100.0, origin); } } },
+        { "Arithmetic", "total%", "t%", "x as a % of y; y stays", Report{ 2, [](Calculator& c, Origin origin) { const double x = c.popReal(); c.push(divide(x, requireReal(c.top())) * 100.0, origin); } } },
         { "Arithmetic", "mod", "", "remainder of y / x", [](double y, double x) { return modulo(y, x); } },
-        { "Arithmetic", "chs", "neg", "change sign", ComplexUnary{ [](auto x) { return -x; } } },
+        { "Arithmetic", "chs", "neg", "change sign", Command::ChangeSign{} },
         { "Arithmetic", "inv", "", "1 / x", ComplexUnary{ [](auto x) { return divide(decltype(x)(1.0), x); } } },
         { "Arithmetic", "abs", "", "absolute value", ComplexUnary{ [](double x) { return std::fabs(x); }, [](Number x) { return Number(std::abs(x)); } } },
         { "Arithmetic", "!", "fact", "factorial", [](double x) { return factorial(x); } },
@@ -652,15 +538,15 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Trigonometry", "tanh", "", "hyperbolic tangent", ComplexUnary{ [](auto x) { return std::tanh(x); } } },
         { "Trigonometry", "atanh", "", "inverse of tanh", ComplexUnary{ [](double x) { return std::atanh(x); }, inverseTanh } },
 
-        { "Angles and time", "deg", "", "work in degrees", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Degrees; } } },
-        { "Angles and time", "rad", "", "work in radians", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Radians; } } },
+        { "Angles and time", "deg", "", "work in degrees", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Degrees; } }, Unchanged },
+        { "Angles and time", "rad", "", "work in radians", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Radians; } }, Unchanged },
         { "Angles and time", "todeg", "", "radians to degrees", [](double x) { return x * DegreesPerRadian; } },
         { "Angles and time", "torad", "", "degrees to radians", [](double x) { return x / DegreesPerRadian; } },
         { "Angles and time", "topolar", "", "y, x to angle, radius", Conversion{ [](const Calculator& c, double y, double x) { return std::pair(c.fromRadians(std::atan2(y, x)), std::hypot(x, y)); }, "angle", "radius", [](const Calculator& c, Number x) { return c.toPolar(x); }, "radius, angle" } },
         { "Angles and time", "torect", "", "angle, radius to y, x", Conversion{ [](const Calculator& c, double y, double x) { return std::pair(x * c.sine(y), x * c.cosine(y)); }, "y", "x", [](const Calculator& c, Number x) { return c.toRectangular(x); }, "x, y" } },
         { "Angles and time", "tohms", "", "hours to h.mmss", [](double x) { return toHoursMinutesSeconds(x); } },
         { "Angles and time", "fromhms", "", "h.mmss to hours", [](double x) { return fromHoursMinutesSeconds(x); } },
-        { "Angles and time", "grad", "", "work in gradians", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Gradians; } } },
+        { "Angles and time", "grad", "", "work in gradians", Action{ 0, [](Calculator& c) { c.angleMode_ = AngleMode::Gradians; } }, Unchanged },
 
         { "Rounding", "round", "", "nearest whole number", EachPart{ [](const Calculator&, double x) { return std::round(x); } } },
         { "Rounding", "floor", "", "round down", EachPart{ [](const Calculator&, double x) { return std::floor(x); } } },
@@ -672,7 +558,7 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Constants", "pi", "", "3.14159...", std::numbers::pi },
         { "Constants", "e", "", "2.71828...", std::numbers::e },
 
-        { "Complex numbers", "i", "", "y + xi: 3 4 i is 3 + 4i", ComplexEntry{ 2, [](Number y, Number x) { return Number(requireReal(y), requireReal(x)); } } },
+        { "Complex numbers", "i", "", "y + xi: 3 4 i is 3 + 4i", ComplexEntry{ 2, [](Number y, Number x) { return Number(y.real(), x.real()); } } },
         { "Complex numbers", "re<>im", "", "exchange the two parts", ComplexEntry{ 1, [](Number, Number x) { return Number(x.imag(), x.real()); } } },
         { "Complex numbers", "re", "", "real part", ComplexUnary{ [](double x) { return x; }, [](Number x) { return Number(x.real()); } } },
         { "Complex numbers", "im", "", "imaginary part", ComplexUnary{ [](double) { return 0.0; }, [](Number x) { return Number(x.imag()); } } },
@@ -680,58 +566,73 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Complex numbers", "complex", "", "allow complex answers", Action{ 0, [](Calculator& c) { c.state_.complexMode = true; } } },
         { "Complex numbers", "real", "", "real numbers only", Action{ 0, [](Calculator& c) { c.leaveComplexMode(); } } },
 
-        { "Stack", "dup", "", "copy level 1", Action{ 1, [](Calculator& c) { const Entry top = c.state_.stack.back(); c.push(top.value, top.origin); } } },
-        { "Stack", "drop", "", "remove level 1", Action{ 1, [](Calculator& c) { c.pop(); } } },
-        { "Stack", "swap", "", "exchange levels 1 and 2", Action{ 2, [](Calculator& c) { std::iter_swap(c.state_.stack.end() - 1, c.state_.stack.end() - 2); } } },
+        { "Stack", "enter", "", "copy x, to type over it", Action{ 1, [](Calculator& c) { const Entry top = c.state_.stack.back(); c.push(top.value, top.origin); } }, Replaces },
+        { "Stack", "clx", "", "make x 0, to type another", Action{ 0, [](Calculator& c) { c.clearX(); } }, ReplacesReal },
+        { "Stack", "dup", "", "copy x", Action{ 1, [](Calculator& c) { const Entry top = c.state_.stack.back(); c.push(top.value, top.origin); } } },
+        { "Stack", "drop", "", "remove x", Action{ 1, [](Calculator& c) { c.popValue(); } } },
+        { "Stack", "swap", "x<>y", "exchange x and y", Action{ 2, [](Calculator& c) { std::iter_swap(c.state_.stack.end() - 1, c.state_.stack.end() - 2); } } },
         { "Stack", "last", "lstx", "x of the last calculation", Action{ 0, [](Calculator& c) { c.push(c.state_.lastX, "last"); } } },
-        { "Stack", "roll", "", "level 1 to the far end", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.end() - 1, c.state_.stack.end()); } } },
-        { "Stack", "unroll", "", "the far end to level 1", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.begin() + 1, c.state_.stack.end()); } } },
+        { "Stack", "roll", "", "move x to the far end", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.end() - 1, c.state_.stack.end()); } } },
+        { "Stack", "unroll", "", "move the far end to x", Action{ 1, [](Calculator& c) { std::rotate(c.state_.stack.begin(), c.state_.stack.begin() + 1, c.state_.stack.end()); } } },
         { "Stack", "clear", "clr", "empty the stack", Action{ 0, [](Calculator& c) { c.state_.stack.clear(); } } },
-        { "Stack", "undo", "", "undo the last line", Action{ 0, [](Calculator& c)
+        { "Stack", "undo", "", "undo the last line", Manual{ [](Calculator& c)
         {
             c.reportLoan_ = c.state_.loan != c.undo_.loan;
             c.reportCashFlow_ = c.state_.cashFlows != c.undo_.cashFlows;
-            c.reportWaiting_ = true;
             c.state_ = c.undo_;
-        } } },
+        } }, Set },
 
-        { "Display", "fix", "", "n decimal places", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Fixed, n - '0' }; } } },
-        { "Display", "sci", "", "scientific, n decimal places", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Scientific, n - '0' }; } } },
-        { "Display", "eng", "", "exponent a multiple of 3", WithArgument{ Digit, 0, [](Calculator& c, char n, const std::string&) { c.display_ = { Display::Mode::Engineering, n - '0' }; } } },
-        { "Display", "std", "all", "as many digits as needed", Action{ 0, [](Calculator& c) { c.display_ = {}; } } },
+        { "Display", "fix", "", "n decimal places", WithArgument{ DigitOrIndex, 0, [](Calculator& c, Arg n, Origin) { c.display_ = { Display::Mode::Fixed, std::clamp(c.digitOf(n), 0, 9) }; } }, Unchanged },
+        { "Display", "sci", "", "scientific, n decimal places", WithArgument{ DigitOrIndex, 0, [](Calculator& c, Arg n, Origin) { c.display_ = { Display::Mode::Scientific, std::clamp(c.digitOf(n), 0, 9) }; } }, Unchanged },
+        { "Display", "eng", "", "exponent a multiple of 3", WithArgument{ DigitOrIndex, 0, [](Calculator& c, Arg n, Origin) { c.display_ = { Display::Mode::Engineering, std::clamp(c.digitOf(n), 0, 9) }; } }, Unchanged },
+        { "Display", "std", "all", "as many digits as needed", Action{ 0, [](Calculator& c) { c.display_ = {}; } }, Unchanged },
 
-        { "Registers", "sto", "", "store x in r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.state_.stack.back().value); } } },
-        { "Registers", "rcl", "", "recall r", WithArgument{ Register, 0, [](Calculator& c, char r, const std::string& origin) { c.push(c.recall(r), origin); } } },
-        { "Registers", "sto+", "", "add x to r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.recall(r) + c.state_.stack.back().value); } } },
-        { "Registers", "sto-", "", "subtract x from r", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.recall(r) - c.state_.stack.back().value); } } },
-        { "Registers", "sto*", "", "multiply r by x", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, c.recall(r) * c.state_.stack.back().value); } } },
-        { "Registers", "sto/", "", "divide r by x", WithArgument{ Register, 1, [](Calculator& c, char r, const std::string&) { c.store(r, divide(c.recall(r), c.state_.stack.back().value)); } } },
-        { "Registers", "regclear", "", "set all registers to 0", Action{ 0, [](Calculator& c) { c.state_.registers = {}; } } },
+        { "Registers", "sto", "", "store x in r", WithArgument{ RegisterOrRandom, 1, [](Calculator& c, Arg r, Origin) { c.storeX(r); } } },
+        { "Registers", "rcl", "", "recall r", WithArgument{ RegisterOrMore, 0, [](Calculator& c, Arg r, Origin origin) { c.pushRecalled(r, origin); } } },
+        { "Registers", "sto+", "", "add x to r", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin) { c.store(r, c.recall(r).number() + c.top().number()); } } },
+        { "Registers", "sto-", "", "subtract x from r", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin) { c.store(r, c.recall(r).number() - c.top().number()); } } },
+        { "Registers", "sto*", "", "multiply r by x", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin) { c.store(r, c.recall(r).number() * c.top().number()); } } },
+        { "Registers", "sto/", "", "divide r by x", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin) { c.store(r, divide(c.recall(r).number(), c.top().number())); } } },
+        { "Registers", "rcl+", "", "add r to x", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin origin) { c.combine(r, [](Number x, Number y) { return x + y; }, origin); } } },
+        { "Registers", "rcl-", "", "subtract r from x", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin origin) { c.combine(r, [](Number x, Number y) { return x - y; }, origin); } } },
+        { "Registers", "rcl*", "", "multiply x by r", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin origin) { c.combine(r, [](Number x, Number y) { return x * y; }, origin); } } },
+        { "Registers", "rcl/", "", "divide x by r", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin origin) { c.combine(r, [](Number x, Number y) { return divide(x, y); }, origin); } } },
+        { "Registers", "x<>", "", "exchange x and r", WithArgument{ Register, 1, [](Calculator& c, Arg r, Origin) { c.exchange(r); } } },
+        { "Registers", "regclear", "", "set all registers to 0", Action{ 0, [](Calculator& c) { c.clearRegisters(); } }, Unchanged },
 
-        { "Statistics", "sum+", "", "add the pair y, x", Action{ 2, [](Calculator& c) { c.addPoint(true); } } },
-        { "Statistics", "sum-", "", "remove the pair y, x", Action{ 2, [](Calculator& c) { c.removePoint(true); } } },
-        { "Statistics", "sumx+", "", "add x alone", Action{ 1, [](Calculator& c) { c.addPoint(false); } } },
-        { "Statistics", "sumx-", "", "remove x alone", Action{ 1, [](Calculator& c) { c.removePoint(false); } } },
-        { "Statistics", "mean", "", "averages of y and x", Action{ 0, [](Calculator& c) { c.pushMeans(); } } },
-        { "Statistics", "sdev", "", "sample standard deviations", Action{ 0, [](Calculator& c) { c.pushDeviations(); } } },
-        { "Statistics", "linreg", "lr", "slope, intercept of line", Action{ 0, [](Calculator& c) { c.pushLine(); } } },
-        { "Statistics", "est", "", "y on that line at x", [](const Calculator& c, double x) { return c.estimate(x); } },
-        { "Statistics", "corr", "", "correlation, -1 to 1", Action{ 0, [](Calculator& c) { c.push(c.correlation(), "corr"); } } },
-        { "Statistics", "sumclear", "", "remove all the data", Action{ 0, [](Calculator& c) { c.state_.data.clear(); } } },
+        { "Matrices", "dim", "", "size: y rows, x columns", WithArgument{ MatrixOrIndex, 2, [](Calculator& c, Arg m, Origin) { c.setMatrixSize(m); } } },
+        { "Matrices", "result", "", "put matrix results in m", WithArgument{ MatrixName, 0, [](Calculator& c, Arg m, Origin) { c.state_.resultMatrix = m.index; } } },
+        { "Matrices", "matrix", "", "function n, listed above", Command::MatrixFunction{} },
+        { "Matrices", "user", "", "USER mode on or off", Manual{ [](Calculator& c) { c.setUserMode(!c.userMode_); } }, Unchanged },
+        { "Matrices", "stou", "", "store x in next element", Advancing{ 1, [](Calculator& c, Arg m, Origin) { return c.storeAndAdvance(m); } } },
+        { "Matrices", "rclu", "", "recall next element", Advancing{ 0, [](Calculator& c, Arg m, Origin origin) { return c.recallAndAdvance(m, origin); } } },
+
+        { "Statistics", "sum+", "", "add the pair y, x", Report{ 1, [](Calculator& c, Origin origin) { c.changePoint(true, true, origin); } }, Replaces },
+        { "Statistics", "sum-", "", "remove the pair y, x", Report{ 1, [](Calculator& c, Origin origin) { c.changePoint(true, false, origin); } }, Replaces },
+        { "Statistics", "sumx+", "", "add x alone", Report{ 1, [](Calculator& c, Origin origin) { c.changePoint(false, true, origin); } }, Replaces },
+        { "Statistics", "sumx-", "", "remove x alone", Report{ 1, [](Calculator& c, Origin origin) { c.changePoint(false, false, origin); } }, Replaces },
+        { "Statistics", "mean", "", "averages of y and x", Report{ 0, [](Calculator& c, Origin origin) { c.pushMeans(origin); } } },
+        { "Statistics", "wmean", "", "mean of y, weighted by x", Report{ 0, [](Calculator& c, Origin origin) { c.pushWeightedMean(origin); } } },
+        { "Statistics", "sdev", "", "sample standard deviations", Report{ 0, [](Calculator& c, Origin origin) { c.pushDeviations(origin); } } },
+        { "Statistics", "linreg", "lr", "slope, intercept of line", Report{ 0, [](Calculator& c, Origin origin) { c.pushLine(origin); } } },
+        { "Statistics", "est", "", "y on that line at x, and r", Report{ 1, [](Calculator& c, Origin origin) { c.pushEstimate(true, origin); } } },
+        { "Statistics", "estx", "", "x on that line at y, and r", Report{ 1, [](Calculator& c, Origin origin) { c.pushEstimate(false, origin); } } },
+        { "Statistics", "corr", "", "correlation r, -1 to 1", Report{ 0, [](Calculator& c, Origin origin) { c.push(c.correlation(), origin); } } },
+        { "Statistics", "sumclear", "", "clear the sums, the stack", Action{ 0, [](Calculator& c) { c.clearSums(); c.state_.stack.clear(); } }, Unchanged },
 
         { "Probability", "comb", "", "ways to pick x out of y", [](double y, double x) { return combinations(y, x); } },
-        { "Probability", "perm", "", "the same, if order matters", [](double y, double x) { return permutations(y, x); } },
-        { "Probability", "rand", "", "random, from 0 up to 1", Action{ 0, [](Calculator& c) { c.push(static_cast<double>(c.random_() >> 11) * 0x1p-53, "rand"); } } },
-        { "Probability", "seed", "", "restart rand from x", Action{ 1, [](Calculator& c) { c.random_.seed(std::bit_cast<std::uint64_t>(c.popReal())); } } },
+        { "Probability", "perm", "", "as comb, if order matters", [](double y, double x) { return permutations(y, x); } },
+        { "Probability", "rand", "", "random, from 0 up to 1", Action{ 0, [](Calculator& c) { c.pushRandom(); } } },
+        { "Probability", "seed", "", "restart rand from x", Action{ 1, [](Calculator& c) { c.setSeed(c.popReal()); } } },
 
         { "Loans and savings", "n", "nper", "number of payments", Action{ 0, [](Calculator& c) { c.storeOrSolve(0); } } },
         { "Loans and savings", "i%", "rate", "interest % per period", Action{ 0, [](Calculator& c) { c.storeOrSolve(1); } } },
         { "Loans and savings", "pv", "", "present value, or loan", Action{ 0, [](Calculator& c) { c.storeOrSolve(2); } } },
         { "Loans and savings", "pmt", "", "each payment", Action{ 0, [](Calculator& c) { c.storeOrSolve(3); } } },
         { "Loans and savings", "fv", "", "future value", Action{ 0, [](Calculator& c) { c.storeOrSolve(4); } } },
-        { "Loans and savings", "finclear", "", "clear all of these", Action{ 0, [](Calculator& c) { c.clearFinancial(); } } },
-        { "Loans and savings", "years", "", "store x years as months", Action{ 1, [](Calculator& c) { c.storeFinancial(&Loan::n, [](double x) { return x * 12.0; }); } } },
-        { "Loans and savings", "apr", "", "store x% a year / 12", Action{ 1, [](Calculator& c) { c.storeFinancial(&Loan::i, [](double x) { return x / 12.0; }); } } },
+        { "Loans and savings", "finclear", "", "clear n to fv, cash flows", Action{ 0, [](Calculator& c) { c.clearFinancial(); } } },
+        { "Loans and savings", "years", "", "store x years as months", Report{ 1, [](Calculator& c, Origin origin) { c.storeConverted(&Loan::n, c.popReal() * 12.0, origin); } } },
+        { "Loans and savings", "apr", "", "store x% a year / 12", Report{ 1, [](Calculator& c, Origin origin) { c.storeConverted(&Loan::i, c.popReal() / 12.0, origin); } } },
         { "Loans and savings", "beg", "", "pay as each period starts", Action{ 0, [](Calculator& c) { c.setPayAtStart(true); } } },
         { "Loans and savings", "end", "", "pay as each period ends", Action{ 0, [](Calculator& c) { c.setPayAtStart(false); } } },
         { "Loans and savings", "amort", "", "split up x payments", Report{ 1, [](Calculator& c, const std::string& origin) { c.amortize(origin); } } },
@@ -739,9 +640,9 @@ std::span<const Calculator::Command> Calculator::commands()
         { "Loans and savings", "oddsimp", "", "simple for a part period", Action{ 0, [](Calculator& c) { c.setCompoundOddPeriod(false); } } },
         { "Loans and savings", "oddcomp", "", "compound for a part period", Action{ 0, [](Calculator& c) { c.setCompoundOddPeriod(true); } } },
 
-        { "Cash flows", "cf0", "", "start a list with x", Action{ 1, [](Calculator& c) { c.addCashFlow(true); } } },
-        { "Cash flows", "cfj", "", "add the next one", Action{ 1, [](Calculator& c) { c.addCashFlow(false); } } },
-        { "Cash flows", "nj", "", "it comes x times in a row", Action{ 1, [](Calculator& c) { c.repeatCashFlow(); } } },
+        { "Cash flows", "cf0", "", "start cash flows with x", Action{ 1, [](Calculator& c) { c.addCashFlow(true); } } },
+        { "Cash flows", "cfj", "", "add the next cash flow", Action{ 1, [](Calculator& c) { c.addCashFlow(false); } } },
+        { "Cash flows", "nj", "", "last flow comes x times", Action{ 1, [](Calculator& c) { c.repeatCashFlow(); } } },
         { "Cash flows", "npv", "", "net present value at i%", Report{ 0, [](Calculator& c, const std::string& origin) { c.pushNetPresentValue(origin); } } },
         { "Cash flows", "irr", "", "i% that makes npv 0", Report{ 0, [](Calculator& c, const std::string& origin) { c.pushInternalRate(origin); } } },
 
@@ -758,28 +659,52 @@ std::span<const Calculator::Command> Calculator::commands()
 
         { "Programs", "lbl", "", "start of program p", Command::ProgramStart{} },
         { "Programs", "rtn", "", "end of the program", Command::ProgramEnd{} },
-        { "Programs", "gsb", "run", "run program p", Command::Call{} },
-        { "Programs", "solve", "", "where p gives 0, near y, x", WithArgument{ Program, 2, [](Calculator& c, char p, const std::string& origin) { c.solve(p, origin); } } },
-        { "Programs", "area", "", "integral of p, y to x", WithArgument{ Program, 2, [](Calculator& c, char p, const std::string& origin) { c.integrateProgram(p, origin); } } },
-        { "Programs", "r/s", "", "stop a program, or go on", Command::Pause{} },
+        { "Programs", "gsb", "run", "run program p", Command::Call{}, Set },
+        { "Programs", "r/s", "", "stop a program, or go on", Command::Pause{}, Set },
+        { "Programs", "pse", "", "show x for a second", Action{ 0, [](Calculator& c) { c.pause(); } }, Unchanged },
+        { "Programs", "solve", "", "where p gives 0, near y, x", Command::Solve{} },
+        { "Programs", "area", "", "integral of p, y to x", WithArgument{ Label, 2, [](Calculator& c, Arg p, Origin origin) { c.integrateProgram(p, origin); } } },
 
-        { "Tests and loops", "x=0?", "", "next step only if x = 0", Test{ None, 1, [](Calculator& c, char) { return c.isZero(); } } },
-        { "Tests and loops", "x!=0?", "", "if x is not 0", Test{ None, 1, [](Calculator& c, char) { return !c.isZero(); } } },
-        { "Tests and loops", "x<0?", "", "if x < 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() < 0; } } },
-        { "Tests and loops", "x<=0?", "", "if x <= 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() <= 0; } } },
-        { "Tests and loops", "x>0?", "", "if x > 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() > 0; } } },
-        { "Tests and loops", "x>=0?", "", "if x >= 0", Test{ None, 1, [](Calculator& c, char) { return c.compareWithZero() >= 0; } } },
-        { "Tests and loops", "x=y?", "", "if x = y", Test{ None, 2, [](Calculator& c, char) { return c.isSameAsY(); } } },
-        { "Tests and loops", "x!=y?", "", "if x is not y", Test{ None, 2, [](Calculator& c, char) { return !c.isSameAsY(); } } },
-        { "Tests and loops", "x<y?", "", "if x < y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() < 0; } } },
-        { "Tests and loops", "x<=y?", "", "if x <= y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() <= 0; } } },
-        { "Tests and loops", "x>y?", "", "if x > y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() > 0; } } },
-        { "Tests and loops", "x>=y?", "", "if x >= y", Test{ None, 2, [](Calculator& c, char) { return c.compareWithY() >= 0; } } },
-        { "Tests and loops", "dse", "", "count r down, skip at end", Test{ Register, 0, [](Calculator& c, char r) { return c.count(r, -1); } } },
-        { "Tests and loops", "isg", "", "count r up, skip at end", Test{ Register, 0, [](Calculator& c, char r) { return c.count(r, 1); } } },
-        { "Tests and loops", "gto", "", "go to lbl p", Command::Jump{} },
+        { "Graphs", "plot", "", "graph of p, from y to x", WithArgument{ Label, 2, [](Calculator& c, Arg p, Origin) { c.plot(p, true); } } },
+        { "Graphs", "plot+", "", "add p to the graph", WithArgument{ Label, 0, [](Calculator& c, Arg p, Origin) { c.plot(p, false); } } },
+        { "Graphs", "yrange", "", "graph only heights y to x", Action{ 2, [](Calculator& c) { c.setGraphHeights(); } } },
+
+        { "Program lines", "p/r", "", "program mode on or off", Manual{ [](Calculator& c) { c.setProgramMode(!c.programMode_); } }, Unchanged },
+        { "Program lines", "sst", "", "run or show the next line", Manual{ [](Calculator& c) { c.stepForward(); } }, Set },
+        { "Program lines", "bst", "", "back one line", Manual{ [](Calculator& c) { c.moveBack(); } }, Unchanged },
+        { "Program lines", "del", "", "delete the line", Manual{ [](Calculator& c) { c.deleteStep(); } }, Unchanged },
+        { "Program lines", "prgmclear", "", "delete every line", Manual{ [](Calculator& c) { c.clearPrograms(); } }, Unchanged },
+        { "Program lines", "eex", "", "the exponent key", Command::Exponent{} },
+        { "Program lines", "scientific", "", "HP-15C programs", Manual{ [](Calculator& c) { c.setModel(Model::Scientific); } }, Unchanged },
+        { "Program lines", "financial", "", "HP-12C programs", Manual{ [](Calculator& c) { c.setModel(Model::Financial); } }, Unchanged },
+
+        { "Tests and loops", "x=0?", "", "next line only if x = 0", Test{ Nothing, 1, [](Calculator& c, Arg) { return c.isZero(); } } },
+        { "Tests and loops", "x!=0?", "", "if x is not 0", Test{ Nothing, 1, [](Calculator& c, Arg) { return !c.isZero(); } } },
+        { "Tests and loops", "x<0?", "", "if x < 0", Test{ Nothing, 1, [](Calculator& c, Arg) { return c.compareWithZero() < 0; } } },
+        { "Tests and loops", "x<=0?", "", "if x <= 0", Test{ Nothing, 1, [](Calculator& c, Arg) { return c.compareWithZero() <= 0; } } },
+        { "Tests and loops", "x>0?", "", "if x > 0", Test{ Nothing, 1, [](Calculator& c, Arg) { return c.compareWithZero() > 0; } } },
+        { "Tests and loops", "x>=0?", "", "if x >= 0", Test{ Nothing, 1, [](Calculator& c, Arg) { return c.compareWithZero() >= 0; } } },
+        { "Tests and loops", "x=y?", "", "if x = y", Test{ Nothing, 2, [](Calculator& c, Arg) { return c.isSameAsY(); } } },
+        { "Tests and loops", "x!=y?", "", "if x is not y", Test{ Nothing, 2, [](Calculator& c, Arg) { return !c.isSameAsY(); } } },
+        { "Tests and loops", "x<y?", "", "if x < y", Test{ Nothing, 2, [](Calculator& c, Arg) { return c.compareWithY() < 0; } } },
+        { "Tests and loops", "x<=y?", "", "if x <= y", Test{ Nothing, 2, [](Calculator& c, Arg) { return c.compareWithY() <= 0; } } },
+        { "Tests and loops", "x>y?", "", "if x > y", Test{ Nothing, 2, [](Calculator& c, Arg) { return c.compareWithY() > 0; } } },
+        { "Tests and loops", "x>=y?", "", "if x >= y", Test{ Nothing, 2, [](Calculator& c, Arg) { return c.compareWithY() >= 0; } } },
+        { "Tests and loops", "test", "", "test n of the HP-15C", Command::NumberedTest{} },
+        { "Tests and loops", "f?", "", "if flag n is set", Test{ DigitOrIndex, 0, [](Calculator& c, Arg n) { return c.flag(c.flagNumber(n)); } } },
+        { "Tests and loops", "sf", "", "set flag n", WithArgument{ DigitOrIndex, 0, [](Calculator& c, Arg n, Origin) { c.setFlag(c.flagNumber(n), true); } } },
+        { "Tests and loops", "cf", "", "clear flag n", WithArgument{ DigitOrIndex, 0, [](Calculator& c, Arg n, Origin) { c.setFlag(c.flagNumber(n), false); } } },
+        { "Tests and loops", "dse", "", "count r down, skip at end", Test{ Register, 0, [](Calculator& c, Arg r) { return c.count(r, -1); } } },
+        { "Tests and loops", "isg", "", "count r up, skip at end", Test{ Register, 0, [](Calculator& c, Arg r) { return c.count(r, 1); } } },
+        { "Tests and loops", "gto", "", "go to lbl p", Command::Jump{}, Unchanged },
     };
     return table;
+}
+
+Calculator::Calculator()
+{
+    std::random_device random;
+    seed_ = (static_cast<std::uint64_t>(random()) << 32 | random()) % 10'000'000'000;
 }
 
 const Calculator::Command* Calculator::find(std::string_view name)
@@ -792,10 +717,21 @@ const Calculator::Command* Calculator::find(std::string_view name)
     return nullptr;
 }
 
-std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
+std::vector<Calculator::Token> Calculator::tokenize(std::string_view line) const
+{
+    std::vector<Token> tokens = split(line, model_, programMode_);
+    checkPrograms(tokens);
+    return tokens;
+}
+
+// Without checking whether the tokens make sense together. Capitals mean the same.
+std::vector<Calculator::Token> Calculator::split(std::string_view text, Model model, bool programMode)
 {
     using Kind = Token::Kind;
 
+    std::string lowerCase(text);
+    std::ranges::transform(lowerCase, lowerCase.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
+    const std::string_view line = lowerCase;
     std::vector<Token> tokens;
     std::size_t pos = 0;
 
@@ -823,6 +759,7 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
         return length;
     };
 
+    Mode mode{ model, programMode };
     while (pos < line.size())
     {
         if (isSpace(line[pos]))
@@ -853,14 +790,27 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
                 while (startsNumber(pos + token.length))
                     ++token.length;
                 token.error = "badly formed number";
-                const std::string_view text = line.substr(pos);
-                if (text == "." || text == "-.")
+                const std::string_view rest = line.substr(pos);
+                if (rest == "." || rest == "-.")
                     token.kind = Kind::Unfinished;
+                if (rest == "." && mode.isProgramMode)  // a line of its own
+                {
+                    token.kind = Kind::Number;
+                    token.key = '.';
+                    token.error.clear();
+                }
             }
             else
             {
                 token.kind = Kind::Number;
             }
+        }
+        else if (line[pos] == '\'' && (startsNumber(pos + 1) || at(pos + 1) == 'e'))
+        {
+            // How a saved program holds the keys that type a number.
+            token.kind = Kind::Number;
+            token.key = line[pos + 1];
+            token.length = 2;
         }
         else
         {
@@ -881,7 +831,7 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
             {
                 // The space in "fix 2" and "sto 1" can be left out.
                 const Command* const command = find(name.substr(0, letters));
-                if (command && command->argument() != Command::Argument::None)
+                if (command && command->takes() != Command::Takes::Nothing)
                 {
                     token.command = command;
                     token.length = letters;
@@ -892,8 +842,13 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
             {
                 const bool isConstant = token.command->is<double>();
                 token.kind = isConstant ? Kind::Constant : isName ? Kind::Function : Kind::Operator;
-                if (token.command->argument() != Command::Argument::None)
-                    readArgument(line, token);
+                if (token.command->takes() != Command::Takes::Nothing)
+                    readArgument(line, mode.model, token);
+                if (token.command->is<Command::NumberedTest>() && token.argument)
+                {
+                    token.command = find(NumberedTests[token.argument.index]);
+                    token.argument = {};
+                }
             }
             else
             {
@@ -904,105 +859,220 @@ std::vector<Calculator::Token> Calculator::tokenize(std::string_view line)
         }
 
         pos += token.length;
+        mode.follow(token);
         tokens.push_back(std::move(token));
     }
-
-    checkPrograms(tokens);
     return tokens;
 }
 
-// Reads the digit or letter after a name such as fix or sto, and makes it part of the token.
-void Calculator::readArgument(std::string_view line, Token& token)
+// What can follow a command that uses a register, other than a digit or a letter. Those that
+// are for a matrix also need the name of one, which the argument does not have yet.
+std::vector<Calculator::LongArgument> Calculator::longArguments(const Command& command)
 {
-    const auto at = [&](std::size_t i) { return i < line.size() ? line[i] : '\0'; };
+    using Kind = Argument::Kind;
+    using enum Command::Takes;
+    const Command::Takes takes = command.takes();
+    std::vector<LongArgument> arguments;
+    if (takes != Register && takes != RegisterOrRandom && takes != RegisterOrMore)
+        return arguments;
+
+    for (std::size_t i = 0; i < std::size(FinancialValues); ++i)
+        arguments.push_back({ FinancialValues[i].longName, { Kind::Financial, static_cast<int>(i) } });
+    if (takes == Register)
+        return arguments;
+    for (const auto& [name, kind] : { std::pair("rand", Kind::Random), std::pair("matrix", Kind::Matrix), std::pair("yx", Kind::Element), std::pair("result", Kind::Result) })
+        arguments.push_back({ name, { kind } });
+    if (takes == RegisterOrMore)
+    {
+        arguments.push_back({ "sum+", { Kind::Sums } });
+        arguments.push_back({ "dim", { Kind::MatrixSize } });
+    }
+    return arguments;
+}
+
+// Reads what follows a name such as fix or sto, and makes it part of the token.
+void Calculator::readArgument(std::string_view line, Model model, Token& token)
+{
+    using Kind = Argument::Kind;
+    using enum Command::Takes;
 
     std::size_t begin = token.begin + token.length;
-    while (isSpace(at(begin)))
+    while (begin < line.size() && isSpace(line[begin]))
         ++begin;
-    std::size_t end = begin;
-    while (isLetter(at(end)) || isDigit(at(end)) || at(end) == '.')
-        ++end;
+    const std::string_view rest = line.substr(begin);
+    const Command::Takes takes = token.command->takes();
+    const std::string_view name = token.command->name;
+    const bool isRegister = takes == Register || takes == RegisterOrRandom || takes == RegisterOrMore;
+    const bool isMatrix = takes == MatrixName || takes == MatrixOrIndex || takes == MatrixElement;
+    const bool wantsLine = takes == LabelOrLine && model == Model::Financial;
 
-    const Command::Argument kind = token.command->argument();
-    const std::string_view word = line.substr(begin, end - begin);
-    if (kind == Command::Argument::Register)
+    const auto accept = [&](Argument argument, std::size_t length)
     {
-        const auto named = std::ranges::find(FinancialValues, word, &FinancialValue::longName);
-        if (named != std::end(FinancialValues))
-        {
-            token.argument = static_cast<char>('A' + (named - FinancialValues));
-            token.length = end - token.begin;
-            return;
-        }
-    }
+        token.argument = argument;
+        token.length = begin + length - token.begin;
+    };
 
-    const bool letterAllowed = kind != Command::Argument::Digit;
-    if (end - begin == 1 && (isDigit(at(begin)) || (letterAllowed && isLetter(at(begin)))))
+    // Longer names come first, as "pv" is not register p.
+    std::vector<LongArgument> names = longArguments(*token.command);
+    if (isRegister || takes == MatrixElement)
+        names.push_back({ "(i)", { Kind::Indirect } });
+    bool startsLongName = false;
+    for (const auto& [longName, argument] : names)
     {
-        token.argument = at(begin);
-        token.length = end - token.begin;
+        const bool wordGoesOn = rest.size() > longName.size() && isLetter(longName.back()) && (isLetter(rest[longName.size()]) || isDigit(rest[longName.size()]));
+        startsLongName |= !rest.empty() && longName.starts_with(rest);
+        if (!rest.starts_with(longName) || wordGoesOn)
+            continue;
+        const bool needsMatrix = argument.kind == Kind::Matrix || argument.kind == Kind::MatrixSize || argument.kind == Kind::Element;
+        if (!needsMatrix)
+            return accept(argument, longName.size());
+
+        const std::size_t next = std::min(rest.find_first_not_of(" \t", longName.size()), rest.size());
+        const std::string_view matrix = rest.substr(next);
+        const std::string_view index = argument.kind == Kind::Element ? "(i)" : argument.kind == Kind::MatrixSize ? "i" : "";
+        const bool isIndex = !index.empty() && matrix.starts_with(index);
+        const std::size_t length = isIndex ? index.size() : 1;
+        const bool isWord = matrix.size() <= length || matrix[length - 1] == ')' || (!isLetter(matrix[length]) && !isDigit(matrix[length]));
+        if (isWord && (isIndex || (!matrix.empty() && isMatrixLetter(matrix.front()))))
+            return accept({ argument.kind, isIndex ? IndexArgument.index : matrix.front() - 'a' }, next + length);
+        token.error = std::format("{} {} needs a letter from a to e after it, such as {} {} a", name, longName, name, longName);
+        token.kind = index.starts_with(matrix) || matrix.empty() ? Token::Kind::Unfinished : Token::Kind::Invalid;
+        token.length = begin + next + std::min(matrix.size(), matrix.find_first_of(" \t")) - token.begin;
         return;
     }
 
-    const std::string_view name = token.command->name;
-    if (kind == Command::Argument::Digit)
+    std::size_t length = 0;
+    while (length < rest.size() && (isLetter(rest[length]) || isDigit(rest[length]) || rest[length] == '.'))
+        ++length;
+    const std::string_view word = rest.substr(0, length);
+    const auto allDigits = [](std::string_view text) { return std::ranges::all_of(text, isDigit); };
+    const auto number = [](std::string_view digits)
+    {
+        int value = 0;
+        std::from_chars(digits.data(), digits.data() + digits.size(), value);
+        return value;
+    };
+
+    bool startsLine = false;
+    if (wantsLine)
+    {
+        // gto 05 is part of a program, and gto .05 only moves there.
+        const bool moves = word.starts_with('.');
+        const std::string_view digits = word.substr(moves ? 1 : 0);
+        if (digits.size() == 2 && allDigits(digits))
+            return accept({ moves ? Kind::Position : Kind::Line, number(digits) }, length);
+        startsLine = digits.size() < 2 && allDigits(digits);
+    }
+    else if (takes == LabelOrLine && rest.starts_with('-'))
+    {
+        length = 1;
+        while (length < rest.size() && isDigit(rest[length]))
+            ++length;
+        if (length == 4)
+            return accept({ Kind::Position, number(rest.substr(1, 3)) }, length);
+        startsLine = length < 4;
+    }
+    else if (isMatrix)
+    {
+        const bool isIndex = takes == MatrixOrIndex && word == "i";
+        if (word.size() == 1 && (isIndex || isMatrixLetter(word.front())))
+            return accept({ Kind::Letter, word.front() - 'a' }, length);
+    }
+    else if (word.size() == 1 && isDigit(word.front()))
+    {
+        return accept({ Kind::Number, word.front() - '0' }, length);
+    }
+    else if (takes != Digit && takes != DigitOrIndex && word.size() == 2 && word.front() == '.' && isDigit(word.back()))
+    {
+        return accept({ Kind::Number, 10 + word.back() - '0' }, length);
+    }
+    else if (word.size() == 1 && isLetter(word.front()))
+    {
+        const Argument letter{ Kind::Letter, word.front() - 'a' };
+        const bool isIndex = letter == IndexArgument;
+        if (isIndex ? takes != Digit && takes != Label : takes != Digit && takes != DigitOrIndex)
+            return accept(letter, length);
+    }
+
+    if (wantsLine)
+        token.error = std::format("{} needs the two digits of a line after it, such as {} 05", name, name);
+    else if (takes == LabelOrLine && rest.starts_with('-'))
+        token.error = std::format("{} - needs the three digits of a line after it, such as {} -005", name, name);
+    else if (takes == Digit || takes == DigitOrIndex)
         token.error = std::format("{} needs one digit after it, such as {} 2", name, name);
+    else if (isMatrix)
+        token.error = std::format("{} needs a letter from a to e after it, such as {} a", name, name);
+    else if (takes == Label && word == "i")
+        token.error = std::format("{}: i cannot be a label, because it is the index register", name);
     else
         token.error = std::format("{} needs one digit or letter after it, such as {} a", name, name);
 
-    const bool atEnd = begin == line.size();
-    const bool startsLongName = kind == Command::Argument::Register && end == line.size() && isStartOfLongName(word);
-    token.kind = atEnd || startsLongName ? Token::Kind::Unfinished : Token::Kind::Invalid;
-    if (!atEnd)
-        token.length = std::max(end, begin + 1) - token.begin;
+    const bool startsPoint = word == "." && takes != Digit && takes != DigitOrIndex && !isMatrix;
+    const bool atEnd = length == rest.size() && (startsLine || startsPoint);
+    token.kind = rest.empty() || atEnd || startsLongName ? Token::Kind::Unfinished : Token::Kind::Invalid;
+    if (!rest.empty())
+        token.length = begin + std::max<std::size_t>(startsLongName ? rest.size() : length, 1) - token.begin;
 }
 
 // Marks anything out of place in or around a program.
-void Calculator::checkPrograms(std::vector<Token>& tokens)
+void Calculator::checkPrograms(std::vector<Token>& tokens) const
 {
-    std::string labels;  // of the program being read, starting with its own name
-    const Token* previous = nullptr;
-    for (Token& token : tokens)
+    std::vector<Argument> labels;  // of the program being read
+    bool inProgram = false;
+    Mode next{ model_, programMode_ };
+    for (std::size_t i = 0; i < tokens.size(); ++i)
     {
-        const bool afterTest = previous && previous->error.empty() && isA<Command::Test>(*previous);
-        previous = &token;
+        Token& token = tokens[i];
         if (!token.command || !token.error.empty())
             continue;
 
-        const bool inProgram = !labels.empty();
-        if (isA<Command::ProgramStart>(token))
+        const Mode mode = next;
+        next.follow(token);
+        const std::string_view name = token.command->name;
+        const bool usesLabel = token.command->takes() == Command::Takes::Label || isA<Command::Call>(token);
+        if (usesLabel && mode.model == Model::Financial)
         {
-            if (labels.find(token.argument) != std::string::npos)
-                token.error = std::format("lbl {}: this program already has a lbl {}", token.argument, token.argument);
-            labels += token.argument;
+            token.error = std::format("{}: only for the programs with labels, which are those of scientific", name);
         }
-        else if (isA<Command::ProgramEnd>(token))
+        else if (isA<Command::Exponent>(token) && !mode.isProgramMode)
         {
-            if (!inProgram)
-                token.error = "rtn: only ends a program that starts with lbl";
-            if (!afterTest)
-                labels.clear();
+            token.error = "eex: only in program mode; elsewhere, type 2e5 for 2 times 10 to the 5";
         }
-        else if (isA<Command::Test>(token) || isA<Command::Jump>(token))
+        else if (mode.isProgramMode)
         {
-            if (!inProgram)
-                token.error = std::format("{}: only works inside a program", token.command->name);
+            continue;
         }
-        else if (inProgram && token.command->name == "undo")
+        else if (isA<Command::ProgramStart>(token))
         {
-            token.error = "undo: cannot be part of a program";
+            if (std::ranges::find(labels, token.argument) != labels.end())
+                token.error = std::format("lbl {}: this program already has a lbl {}", argumentName(token.argument), argumentName(token.argument));
+            labels.push_back(token.argument);
+            inProgram = true;
+        }
+        else if (inProgram && endsAt(tokens, i))
+        {
+            labels.clear();
+            inProgram = false;
+        }
+        else if (isA<Command::Test>(token) && !inProgram)
+        {
+            token.error = std::format("{}: only works inside a program", name);
+        }
+        else if (inProgram && (isA<Command::Manual>(token) || token.argument.kind == Argument::Kind::Position))
+        {
+            token.error = std::format("{}: cannot be part of a program", name);
         }
         if (!token.error.empty())
             token.kind = Token::Kind::Invalid;
     }
 
-    if (tokens.empty() || !tokens.back().error.empty())
+    if (tokens.empty() || !tokens.back().error.empty() || next.isProgramMode)
         return;
     Token& last = tokens.back();
     if (isA<Command::ProgramStart>(last) && labels.size() == 1)
     {
         last.kind = Token::Kind::Unfinished;
-        last.error = std::format("lbl {} needs its steps on the same line, such as lbl {} sq 2 - rtn", last.argument, last.argument);
+        last.error = std::format("lbl {} needs its steps on the same line, such as lbl {} sq 2 - rtn", argumentName(last.argument), argumentName(last.argument));
     }
     else if (isA<Command::Test>(last))
     {
@@ -1011,28 +1081,43 @@ void Calculator::checkPrograms(std::vector<Token>& tokens)
     }
 }
 
-bool Calculator::readyToRun(std::string_view line)
+bool Calculator::endsInsideProgram(std::string_view line) const
 {
     const std::vector<Token> tokens = tokenize(line);
-    if (tokens.empty() || !std::ranges::all_of(tokens, &std::string::empty, &Token::error))
-        return false;
-
-    for (auto token = tokens.begin(); token != tokens.end(); ++token)
+    Mode mode{ model_, programMode_ };
+    bool inProgram = false;
+    for (std::size_t i = 0; i < tokens.size(); ++i)
     {
-        if (!isA<Command::ProgramStart>(*token))
-            continue;
-        token = endOfProgram(token + 1, tokens.end());
-        if (token == tokens.end())
-            return false;
+        inProgram = inProgram ? !endsAt(tokens, i) : !mode.isProgramMode && isA<Command::ProgramStart>(tokens[i]);
+        mode.follow(tokens[i]);
     }
+    return inProgram;
+}
+
+bool Calculator::needsArgument(std::string_view line) const
+{
+    const std::vector<Token> tokens = tokenize(line);
+    return !tokens.empty() && tokens.back().kind == Token::Kind::Unfinished && tokens.back().command && !tokens.back().argument;
+}
+
+bool Calculator::readyToRun(std::string_view line) const
+{
+    const std::vector<Token> tokens = tokenize(line);
+    if (tokens.empty() || !std::ranges::all_of(tokens, &std::string::empty, &Token::error) || endsInsideProgram(line))
+        return false;
 
     const Token& last = tokens.back();
     if (!last.command)
         return false;
     if (last.begin + last.length < line.size())
         return true;  // followed by a space
-    if (last.command->argument() == Command::Argument::Register && isStartOfLongName({ &last.argument, 1 }))
-        return false;  // "sto p" could become "sto pv"
+    if (last.argument.kind == Argument::Kind::Letter)
+    {
+        // "sto p" could become "sto pv", and "rcl s" could become "rcl sum+".
+        const char letter = static_cast<char>('a' + last.argument.index);
+        if (std::ranges::any_of(longArguments(*last.command), [&](const LongArgument& longer) { return longer.name.front() == letter; }))
+            return false;
+    }
 
     const std::string_view name = line.substr(last.begin);
     if (isLetter(name.front()))
@@ -1049,6 +1134,16 @@ bool Calculator::readyToRun(std::string_view line)
     return tokenize(std::string(line) + '0').size() == tokens.size() + 1;
 }
 
+std::string Calculator::withEnter(const std::string& line) const
+{
+    if (endsInsideProgram(line))
+        return line;
+    const std::vector<Token> tokens = tokenize(line);
+    if (tokens.empty())
+        return state_.stack.empty() && !programMode_ ? line : "enter";
+    return tokens.back().kind == Token::Kind::Number ? line + " enter" : line;
+}
+
 std::vector<Calculator::Suggestion> Calculator::suggestions(std::string_view prefix)
 {
     std::vector<Suggestion> result;
@@ -1063,8 +1158,26 @@ std::vector<Calculator::Suggestion> Calculator::suggestions(std::string_view pre
     return result;
 }
 
+bool Calculator::sameApartFromPosition(const State& a, const State& b)
+{
+    return a.stack == b.stack && a.registers == b.registers && a.data == b.data && a.lastX == b.lastX && a.complexMode == b.complexMode
+        && a.matrices == b.matrices && a.resultMatrix == b.resultMatrix
+        && a.flags == b.flags && a.loan == b.loan && a.cashFlows == b.cashFlows && a.solveNext == b.solveNext
+        && a.scientific.lines == b.scientific.lines && a.financial.lines == b.financial.lines;
+}
+
 void Calculator::evaluate(std::string_view line)
 {
+    reportLoan_ = false;
+    reportCashFlow_ = false;
+    stoppedAt_ = 0;
+    steppedOver_ = 0;
+    linesAdded_ = 0;
+    programNote_.clear();
+    matrixNote_.clear();
+    drewGraph_ = false;
+    startClock();
+
     const std::vector<Token> tokens = tokenize(line);
     for (const Token& token : tokens)
     {
@@ -1075,35 +1188,49 @@ void Calculator::evaluate(std::string_view line)
     const State before = state_;
     const auto rememberForUndo = [&]
     {
-        if (state_ != before)
+        if (!sameApartFromPosition(state_, before))
             undo_ = before;
     };
 
-    reportWaiting_ = false;
-    reportLoan_ = false;
-    reportCashFlow_ = false;
-    steps_ = 0;
-    deadline_ = std::chrono::steady_clock::now() + MaxTime;
+    const auto stepOf = [&](const Token& token, bool isRecorded)
+    {
+        const Step step{ token.command, token.argument, token.value, token.key };
+        return userMode() ? inUserMode(step, isRecorded) : step;
+    };
+    const auto goesInProgram = [&](const Token& token)
+    {
+        return programMode_ && !isA<Command::Manual>(token) && token.argument.kind != Argument::Kind::Position;
+    };
     try
     {
-        for (auto token = tokens.begin(); token != tokens.end(); ++token)
+        for (std::size_t i = 0; i < tokens.size();)
         {
-            if (!isA<Command::ProgramStart>(*token))
+            std::size_t end = i + 1;
+            if (goesInProgram(tokens[i]))
             {
-                step(*token);
-                continue;
+                while (end < tokens.size() && goesInProgram(tokens[end]))
+                    ++end;
+                addTyped(line, std::span(tokens).subspan(i, end - i));
             }
-
-            // Keep the steps up to rtn, or up to the end of the line, for later.
-            const auto first = token + 1;
-            const auto last = endOfProgram(first, tokens.end());
-            if (first == last)
-                programs_.erase(token->argument);
-            else
-                programs_[token->argument] = std::make_shared<const Program>(std::vector<Token>(first, last), std::string(line.substr(first->begin, (last - 1)->begin + (last - 1)->length - first->begin)));
-            if (last == tokens.end())
-                break;
-            token = last;
+            else if (isA<Command::ProgramStart>(tokens[i]))
+            {
+                // Keep the steps up to rtn, or up to the end of the line, for later.
+                while (end < tokens.size() && !endsAt(tokens, end - 1))
+                    ++end;
+                Lines steps;
+                for (std::size_t j = i; j < end; ++j)
+                    steps.push_back(stepOf(tokens[j], true));
+                storeRoutine(steps);
+            }
+            else if (const Step step = stepOf(tokens[i], false); !run(step))
+            {
+                // Only a few commands can say no here. Solve has left what it found on the stack.
+                if (isA<Command::Solve>(step))
+                    throw CalcError(std::format("{}: no root found; x is where it came closest to 0, and z is its value there", stepName(step)));
+                if (isA<Command::MatrixFunction>(step))
+                    throw CalcError(std::format("{}: x is not a matrix", stepName(step)));
+            }
+            i = end;
         }
     }
     catch (const CalcError&)
@@ -1114,38 +1241,106 @@ void Calculator::evaluate(std::string_view line)
     rememberForUndo();
 }
 
-bool Calculator::step(const Token& token)
+void Calculator::startClock()
 {
-    countStep();
-    if (token.command)
-        return run(token);
-    push(token.value);
-    return true;
+    steps_ = 0;
+    deadline_ = std::chrono::steady_clock::now() + MaxTime;
 }
 
 void Calculator::countStep()
 {
     // Looking at the clock takes longer than many steps do, so only now and then.
-    if (++steps_ % 64 == 0 && std::chrono::steady_clock::now() > deadline_)
-        throw ProgramError(std::format("stopped after {} seconds, in case this would never end", MaxTime.count()));
+    if (++steps_ % 64 != 0)
+        return;
+    if (!listener_.stopWanted)
+    {
+        if (std::chrono::steady_clock::now() > deadline_)
+            throw ProgramError(std::format("stopped after {} seconds, in case this would never end", MaxTime.count()));
+    }
+    else if (listener_.stopWanted())
+    {
+        if (!canStop_)
+            throw ProgramError("stopped, because a key was pressed");
+        stopping_ = true;
+    }
 }
 
-bool Calculator::run(const Token& token)
+// Returns false if the step is a test that is not true.
+bool Calculator::run(const Step& step)
 {
-    const Command& command = *token.command;
-    const auto name = [&]
+    countStep();
+    if (step.key)
     {
-        return token.argument ? std::format("{} {}", command.name, argumentName(token.argument)) : std::string(command.name);
-    };
+        typeKey(step.key);
+        return true;
+    }
+    if (step.command && step.command->is<Command::ChangeSign>() && !state_.typed.empty())
+    {
+        typeSign();
+        return true;
+    }
+    if (!isA<Command::Manual>(step))
+        state_.typed.clear();
+    if (step.command)
+        return runCommand(step);
+    push(step.value);
+    return true;
+}
+
+// Adds a key to the number that a program is typing, and shows it in x.
+void Calculator::typeKey(char key)
+{
+    std::string& typed = state_.typed;
+    const bool isNew = typed.empty();
+    const bool hasExponent = typed.find('e') != std::string::npos;
+    if (key == 'e' ? hasExponent : key == '.' && (hasExponent || typed.find('.') != std::string::npos))
+        return;
+    if (isNew)
+        push(0.0);
+    if (isNew && key == 'e')
+        typed = '1';
+    typed += key;
+    setTyped();
+}
+
+// The sign belongs to the exponent, once that has been started.
+void Calculator::typeSign()
+{
+    std::string& typed = state_.typed;
+    const std::size_t exponent = typed.find('e');
+    const std::size_t sign = exponent == std::string::npos ? 0 : exponent + 1;
+    if (sign < typed.size() && typed[sign] == '-')
+        typed.erase(sign, 1);
+    else
+        typed.insert(sign, 1, '-');
+    setTyped();
+}
+
+void Calculator::setTyped()
+{
+    const std::string& typed = state_.typed;
+    const std::string text = typed.substr(0, typed.find_last_of("0123456789.") + 1);
+    double value = 0.0;  // which is what a point alone means
+    if (std::from_chars(text.data(), text.data() + text.size(), value).ec == std::errc::result_out_of_range)
+        throw CalcError(std::format("number out of range: {}", text));
+    top() = Number(value + 0.0, top().number().imag());
+}
+
+bool Calculator::runCommand(const Step& step)
+{
+    const Command& command = *step.command;
+    const auto name = [&] { return stepName(step); };
 
     std::vector<Entry>& stack = state_.stack;
-    const std::size_t needed = command.arity(state_.complexMode);
+    const std::size_t withMatrix = matrixArity(command);
+    const std::size_t needed = withMatrix > 0 ? withMatrix : command.arity(state_.complexMode, step.argument);
     if (stack.size() < needed)
     {
         const bool perhapsInterest = command.name == "i";  // as it is on the HP-12C
         throw CalcError(std::format("{}: needs {} value{} on the stack{}", name(), needed, needed == 1 ? "" : "s", perhapsInterest ? " (for the interest rate, type i%)" : ""));
     }
-    if (needed > 0)
+    // Dropping the number that a command such as pv has stored is not a new number to store.
+    if (needed > 0 && command.name != "drop")
         state_.solveNext = false;
 
     // The operands and the command, in the order they would be typed. Not needed
@@ -1158,26 +1353,38 @@ bool Calculator::run(const Token& token)
         origin += name();
     }
 
-    // An error puts back what was on the stack. If it is inside a program, whatever
-    // ran the program does that.
-    std::vector<Entry> before;
+    // An error puts back what was on the stack. In a program, which can take a great many
+    // steps, only the operands are kept for that, as a step that fails changes nothing else.
+    const std::size_t kept = depth_ == 0 ? 0 : stack.size() - needed;
+    const std::vector<Entry> before(stack.begin() + kept, stack.end());
+    const bool hasMatrix = depth_ == 0 && std::ranges::any_of(before, [](const Entry& entry) { return entry.value.isMatrix(); });
+    const std::array<Matrix, MatrixCount> matricesBefore = hasMatrix ? state_.matrices : std::array<Matrix, MatrixCount>{};
     const bool modeBefore = state_.complexMode;
-    if (depth_ == 0)
-        before = stack;
+    const Lift liftBefore = state_.lift;
     const auto putBack = [&]
     {
-        if (depth_ > 0)
-            return;
-        stack = before;
+        stack.resize(kept);
+        stack.insert(stack.end(), before.begin(), before.end());
         state_.complexMode = modeBefore;
+        state_.lift = liftBefore;
     };
 
+    // A command that takes its operands off the stack leaves nothing to write over.
+    if (needed > 0 || command.is<Command::Call>())
+        state_.lift = Lift::Lifted;
+
+    bool result = true;
     try
     {
-        if (const auto* test = std::get_if<Command::Test>(&command.operation))
-            return test->isTrue(*this, token.argument);
-
-        if (const auto* constant = std::get_if<double>(&command.operation))
+        if (withMatrix > 0)
+        {
+            calculateWithMatrices(command.name, origin);
+        }
+        else if (const auto* test = std::get_if<Command::Test>(&command.operation))
+        {
+            result = test->isTrue(*this, step.argument);
+        }
+        else if (const auto* constant = std::get_if<double>(&command.operation))
         {
             push(*constant, origin);
         }
@@ -1187,21 +1394,50 @@ bool Calculator::run(const Token& token)
         }
         else if (const auto* report = std::get_if<Command::Report>(&command.operation))
         {
-            const Number x = needed > 0 ? stack.back().value : state_.lastX;
+            const Value x = needed > 0 ? stack.back().value : state_.lastX;
             report->run(*this, origin);
             state_.lastX = x;
         }
         else if (const auto* withArgument = std::get_if<Command::ArgumentAction>(&command.operation))
         {
-            withArgument->run(*this, token.argument, origin);
+            withArgument->run(*this, step.argument, origin);
+        }
+        else if (const auto* advancing = std::get_if<Command::AdvancingAction>(&command.operation))
+        {
+            result = advancing->run(*this, step.argument, origin);
+        }
+        else if (command.is<Command::MatrixFunction>())
+        {
+            result = runMatrixFunction(step.argument.index, origin);
+        }
+        else if (const auto* manual = std::get_if<Command::Manual>(&command.operation))
+        {
+            manual->run(*this);
+        }
+        else if (command.is<Command::Solve>())
+        {
+            result = solve(step.argument, origin);
         }
         else if (command.is<Command::Call>())
         {
-            callProgram(token.argument);
+            callProgram(step.argument);
         }
         else if (command.is<Command::Pause>())
         {
-            resumeProgram();
+            runFromPrompt(name());
+        }
+        else if (command.is<Command::Jump>())
+        {
+            moveTo(step.argument);
+        }
+        else if (command.is<Command::ProgramEnd>())
+        {
+            returnToStart();
+        }
+        else if (command.is<Command::ChangeSign>())
+        {
+            const Number x = pop();
+            push(Number(-x.real(), x.imag()), origin);  // only the real part, as on the HP-15C
         }
         else
         {
@@ -1235,15 +1471,15 @@ bool Calculator::run(const Token& token)
                 }
                 else
                 {
-                    const double result = trigonometric->inAngleMode(*this, x.real());
-                    if (std::isnan(result))
+                    const double answer = trigonometric->inAngleMode(*this, x.real());
+                    if (std::isnan(answer))
                         apply(trigonometric->inRadians, x);  // complains if the answer is complex
-                    push(result, origin);
+                    push(answer, origin);
                 }
             }
             else if (const auto* eachPart = std::get_if<Command::EachPart>(&command.operation))
             {
-                push({ eachPart->run(*this, x.real()), eachPart->run(*this, x.imag()) }, origin);
+                push(Number(eachPart->run(*this, x.real()), eachPart->run(*this, x.imag())), origin);
             }
             else if (const auto* entry = std::get_if<Command::ComplexEntry>(&command.operation))
             {
@@ -1259,9 +1495,9 @@ bool Calculator::run(const Token& token)
                 }
                 else
                 {
-                    const auto [level2, level1] = conversion.run(*this, popReal(), x.real());
-                    push(level2, std::format("{} ({})", origin, conversion.level2));
-                    push(level1, std::format("{} ({})", origin, conversion.level1));
+                    const auto [y, newX] = conversion.run(*this, popReal(), x.real());
+                    push(y, std::format("{} ({})", origin, conversion.yMeans));
+                    push(newX, std::format("{} ({})", origin, conversion.xMeans));
                 }
             }
             state_.lastX = x;
@@ -1272,35 +1508,72 @@ bool Calculator::run(const Token& token)
         putBack();
         throw;
     }
+    catch (const ProgramFailure&)
+    {
+        throw;
+    }
     catch (const CalcError& error)
     {
         putBack();
         throw CalcError(std::format("{}: {}", name(), error.what()));
     }
-    return true;
+
+    switch (command.next)
+    {
+    case Command::Next::Lifts:        state_.lift = Lift::Lifted; break;
+    case Command::Next::Unchanged:    state_.lift = liftBefore; break;
+    case Command::Next::Replaces:     state_.lift = Lift::Replaced; break;
+    case Command::Next::ReplacesReal: state_.lift = Lift::RealReplaced; break;
+    default: break;
+    }
+
+    // What a matrix on the stack came from is no longer true if this has changed the matrix.
+    for (std::size_t i = 0; hasMatrix && i < std::min(before.size(), stack.size()); ++i)
+    {
+        const Value& value = stack[i].value;
+        if (stack[i] == before[i] && value.isMatrix() && state_.matrices[value.matrix()] != matricesBefore[value.matrix()])
+            stack[i].origin.clear();
+    }
+    return result;
 }
 
 // Only finite values ever reach the stack. A complex one turns on complex mode.
-void Calculator::push(Number value, std::string origin)
+void Calculator::push(Value value, std::string origin)
 {
-    if (std::isinf(value.real()) || std::isinf(value.imag()))
+    Number number = value.isMatrix() ? Number() : value.number();
+    if (std::isinf(number.real()) || std::isinf(number.imag()))
         throw CalcError("result is infinite or too large");
-    if (std::isnan(value.real()) || std::isnan(value.imag()))
+    if (std::isnan(number.real()) || std::isnan(number.imag()))
         throw CalcError("not defined for this value");
     if (depth_ > 0 && state_.stack.size() >= MaxStack)
         throw ProgramError(std::format("stopped, because the program has put {} values on the stack", MaxStack));
-    if (value.imag() != 0.0)
+    if (number.imag() != 0.0)
         state_.complexMode = true;
     state_.solveNext = false;
-    // Adding 0 turns -0 into 0.
-    state_.stack.push_back({ { value.real() + 0.0, value.imag() + 0.0 }, std::move(origin) });
+    if (state_.lift != Lift::Lifted && !state_.stack.empty())
+    {
+        if (state_.lift == Lift::RealReplaced && number.imag() == 0.0 && !top().isMatrix())
+            number.imag(top().number().imag());
+        state_.stack.pop_back();
+    }
+    state_.lift = Lift::Lifted;
+    if (!value.isMatrix())
+        value = Number(number.real() + 0.0, number.imag() + 0.0);  // adding 0 turns -0 into 0
+    state_.stack.push_back({ value, std::move(origin) });
 }
 
-Calculator::Number Calculator::pop()
+Calculator::Value Calculator::popValue()
 {
-    const Number value = state_.stack.back().value;
+    const Value value = state_.stack.back().value;
     state_.stack.pop_back();
     return value;
+}
+
+// Keeps the imaginary part, as the HP-15C does.
+void Calculator::clearX()
+{
+    if (!state_.stack.empty())
+        state_.stack.back() = { Number(0.0, top().isMatrix() ? 0.0 : top().number().imag()), {} };
 }
 
 double Calculator::popReal()
@@ -1328,107 +1601,329 @@ Calculator::Number Calculator::apply(const Function& function, Operands... opera
 void Calculator::leaveComplexMode()
 {
     state_.complexMode = false;
-    state_.lastX = state_.lastX.real();
+    if (!state_.lastX.isMatrix())
+        state_.lastX = state_.lastX.number().real();
     for (Entry& entry : state_.stack)
     {
-        if (entry.value.imag() != 0.0)
-            entry = { entry.value.real(), formatNumber(entry.value) + " real" };
+        if (!entry.value.isMatrix() && entry.value.number().imag() != 0.0)
+            entry = { entry.value.number().real(), formatNumber(entry.value) + " real" };
     }
 }
 
-Calculator::Number& Calculator::storage(char name)
+// What the index register holds, as a whole number.
+int Calculator::indexValue() const
 {
-    return state_.registers[isDigit(name) ? name - '0' : name - 'a' + 10];
+    const Value& index = state_.registers[IndexRegister];
+    if (index.isMatrix())
+        throw CalcError(std::format("i holds the matrix {}, and not a number", matrixName(index.matrix())));
+    return static_cast<int>(std::clamp(index.number().real(), -1e6, 1e6));
 }
 
-Calculator::Number Calculator::recall(char name)
+int Calculator::digitOf(const Argument& argument) const
 {
-    const FinancialValue* const financial = financialValue(name);
-    return financial ? Number(state_.loan.*financial->value) : storage(name);
+    return argument == IndexArgument ? indexValue() : argument.index;
 }
 
-void Calculator::store(char name, Number value)
+int Calculator::flagNumber(const Argument& argument) const
 {
-    if (!std::isfinite(value.real()) || !std::isfinite(value.imag()))
-        throw CalcError("result is infinite or too large");
-    if (const FinancialValue* const financial = financialValue(name))
+    const int number = digitOf(argument);
+    if (number < 0 || number > 9)
+        throw CalcError(std::format("i holds {}, but the flags go from 0 to 9", number));
+    return number;
+}
+
+void Calculator::setFlag(int number, bool set)
+{
+    state_.flags[number] = set && number != 8;
+    if (number == 8 && set)
+        state_.complexMode = true;
+    else if (number == 8)
+        leaveComplexMode();
+}
+
+Calculator::Value& Calculator::storage(const Argument& argument)
+{
+    if (argument.kind == Argument::Kind::Letter)
+        return state_.registers[NumberedRegisters + argument.index];
+    if (argument.kind != Argument::Kind::Indirect)
+        return state_.registers[argument.index];
+    const int index = std::abs(indexValue());
+    if (index >= NumberedRegisters)
+        throw CalcError(std::format("i holds {}, but the registers go from 0 to {}", index, NumberedRegisters - 1));
+    return state_.registers[index];
+}
+
+// The registers a to e give way to the matrices of the same name, once those have a size.
+Calculator::Value Calculator::recall(const Argument& argument)
+{
+    using Kind = Argument::Kind;
+    switch (argument.kind)
     {
-        state_.loan.*financial->value = requireReal(value);
-        reportLoan_ = true;
+    case Kind::Financial: return state_.loan.*FinancialValues[argument.index].value;
+    case Kind::Random:    return randomNumber();
+    case Kind::Matrix:    return Value::ofMatrix(argument.index);
+    case Kind::Result:    return Value::ofMatrix(state_.resultMatrix);
+    default: break;
+    }
+    if (const std::optional<int> matrix = matrixInUse(argument))
+        return elementAt(currentElement(*matrix));
+    return storage(argument);
+}
+
+void Calculator::pushRecalled(const Argument& argument, const std::string& origin)
+{
+    using Kind = Argument::Kind;
+    if (argument.kind == Kind::Sums)
+    {
+        const Sums s = sums();
+        push(s.y, origin + " (y)");
+        push(s.x, origin + " (x)");
+    }
+    else if (argument.kind == Kind::MatrixSize)
+    {
+        const Matrix& matrix = state_.matrices[matrixOf(argument)];
+        push(static_cast<double>(matrix.rows()), origin + " (rows)");
+        push(static_cast<double>(matrix.columns()), origin + " (columns)");
+    }
+    else if (argument.kind == Kind::Element)
+    {
+        const Element element = popElement(argument);
+        push(elementAt(element), origin);
+    }
+    else if (const std::optional<int> matrix = matrixInUse(argument))
+    {
+        const Element element = currentElement(*matrix);
+        push(elementAt(element), std::format("{} ({},{})", origin, element.row + 1, element.column + 1));
+    }
+    else
+    {
+        push(recall(argument), origin);
+    }
+}
+
+void Calculator::storeX(const Argument& argument)
+{
+    if (argument.kind != Argument::Kind::Element)
+    {
+        store(argument, top());
         return;
     }
-    storage(name) = value;
+    const Element element = popElement(argument);
+    setElement(element, top());
 }
 
+void Calculator::store(const Argument& argument, const Value& value)
+{
+    using Kind = Argument::Kind;
+    if (!value.isMatrix() && (!std::isfinite(value.number().real()) || !std::isfinite(value.number().imag())))
+        throw CalcError("result is infinite or too large");
+    if (argument.kind == Kind::Financial)
+    {
+        state_.loan.*FinancialValues[argument.index].value = requireReal(value);
+        reportLoan_ = true;
+    }
+    else if (argument.kind == Kind::Random)
+    {
+        setSeed(requireReal(value));
+    }
+    else if (argument.kind == Kind::Matrix)
+    {
+        copyToMatrix(argument.index, value);
+    }
+    else if (argument.kind == Kind::Result)
+    {
+        state_.resultMatrix = matrixIn(value);
+    }
+    else if (const std::optional<int> matrix = matrixInUse(argument))
+    {
+        setElement(currentElement(*matrix), value);
+    }
+    else
+    {
+        storage(argument) = value;
+    }
+}
+
+// Recall arithmetic: changes x by what a register holds.
+void Calculator::combine(const Argument& argument, Number (*operation)(Number, Number), const std::string& origin)
+{
+    const Number x = pop();
+    push(operation(x, recall(argument).number()), origin);
+    state_.lastX = x;
+}
+
+void Calculator::exchange(const Argument& argument)
+{
+    const Value x = top();
+    const Value stored = recall(argument);
+    store(argument, x);
+    popValue();
+    push(stored, std::format("x<> {}", argumentName(argument)));
+}
+
+// On the HP-12C this clears everything but the programs.
+void Calculator::clearRegisters()
+{
+    clearSums();
+    state_.registers = {};
+    if (model_ == Model::Scientific)
+        return;
+    clearFinancial();
+    state_.stack.clear();
+    state_.lastX = 0.0;
+}
+
+// Gives the same random numbers as the HP-15C, which has ten digits.
+void Calculator::pushRandom()
+{
+    seed_ = (1'574'352'261 * seed_ + 1'017'980'433) % 10'000'000'000;
+    push(randomNumber(), "rand");
+}
+
+void Calculator::setSeed(double value)
+{
+    const Decimal number(value);
+    if (value < 0.0 || value >= 1.0)  // only its digits count
+        value = std::fabs(number.value()) / std::pow(10.0, number.exponent + 1);
+    seed_ = static_cast<std::uint64_t>(std::llround(value * 1e10)) % 10'000'000'000;
+}
+
+// A matrix is never 0, and it is only the same as itself, whatever its elements are.
 bool Calculator::isZero() const
 {
-    return isSame(state_.stack.back().value, 0.0);
+    const Value& x = state_.stack.back().value;
+    return !x.isMatrix() && isSame(x.number(), 0.0);
 }
 
 bool Calculator::isSameAsY() const
 {
-    return isSame(state_.stack.back().value, state_.stack[state_.stack.size() - 2].value);
+    const Value& x = state_.stack.back().value;
+    const Value& y = state_.stack[state_.stack.size() - 2].value;
+    return x.isMatrix() || y.isMatrix() ? x == y : isSame(x.number(), y.number());
 }
 
+// Which is larger depends only on the real parts, as on the HP-15C.
 int Calculator::compareWithZero() const
 {
-    return compare(requireReal(state_.stack.back().value), 0.0);
+    return compare(state_.stack.back().value.number().real(), 0.0);
 }
 
 int Calculator::compareWithY() const
 {
-    return compare(requireReal(state_.stack.back().value), requireReal(state_.stack[state_.stack.size() - 2].value));
+    return compare(state_.stack.back().value.number().real(), state_.stack[state_.stack.size() - 2].value.number().real());
 }
 
 // Moves a loop counter on by one step, up or down, and returns whether the loop goes
 // on. As on the HP-15C, the register holds nnnnn.xxxyy: the count, the count to end at
 // and the size of the step, where 00 means 1. So 10 counts down to 0 in steps of 1.
-bool Calculator::count(char name, int direction)
+bool Calculator::count(const Argument& argument, int direction)
 {
-    const double value = requireReal(recall(name));
+    const double value = requireReal(recall(argument));
     const double control = std::floor(scaledFraction(std::fabs(value), 100000.0));  // xxxyy
     const double end = std::floor(control / 100.0);
     const double size = control - end * 100.0;
     const double next = std::trunc(value) + direction * (size == 0.0 ? 1.0 : size);
-    store(name, next < 0.0 ? next - control / 100000.0 : next + control / 100000.0);
+    store(argument, next < 0.0 ? next - control / 100000.0 : next + control / 100000.0);
     return direction > 0 ? next <= end : next > end;
 }
 
-Calculator::DataPoint Calculator::popPoint(bool paired)
+void Calculator::Sums::add(const DataPoint& point, double sign)
 {
-    if (!state_.data.empty() && state_.paired != paired)
-    {
-        throw CalcError(state_.paired ? "the data so far is pairs; use sum+ and sum-, or sumclear to start again"
-                                      : "the data so far is single values; use sumx+ and sumx-, or sumclear to start again");
-    }
+    n += sign;
+    x += sign * point.x;
+    xx += sign * point.x * point.x;
+    y += sign * point.y;
+    yy += sign * point.y * point.y;
+    xy += sign * point.x * point.y;
+}
+
+// The sums of the statistics are in six registers, as on the HP calculators: from 2 on
+// the HP-15C and from 1 on the HP-12C. They stay where the first point put them.
+int Calculator::firstSum() const
+{
+    if (state_.firstSum != 0)
+        return state_.firstSum;
+    return model_ == Model::Financial ? 1 : 2;
+}
+
+Calculator::Sums Calculator::sums() const
+{
+    const auto at = [&](int index) { return requireReal(state_.registers[firstSum() + index]); };
+    return { at(0), at(1), at(2), at(3), at(4), at(5) };
+}
+
+void Calculator::setSums(const Sums& sums)
+{
+    const double values[] = { sums.n, sums.x, sums.xx, sums.y, sums.yy, sums.xy };
+    if (!std::ranges::all_of(values, [](double value) { return std::isfinite(value); }))
+        throw CalcError("result is infinite or too large");
+    std::ranges::copy(values, state_.registers.begin() + firstSum());
+}
+
+void Calculator::clearSums()
+{
+    setSums({});
+    state_.data.clear();
+    state_.dataSums = {};
+    state_.firstSum = 0;
+    state_.singles = false;
+}
+
+// Adds the point x, y to the statistics or takes it away again. y stays, and the number
+// of points takes the place of x.
+void Calculator::changePoint(bool paired, bool add, const std::string& origin)
+{
     const double x = popReal();
-    return { x, paired ? popReal() : 0.0 };
+    paired = paired && !state_.stack.empty();
+    const DataPoint point{ x, paired ? requireReal(top()) : 0.0 };
+
+    if (sums() == Sums{})
+        clearSums();
+    Sums total = sums();
+    if (total == Sums{} && !paired)
+        state_.singles = true;
+    else if (paired)
+        state_.singles = false;
+    const bool knowsData = total == state_.dataSums;
+    total.add(point, add ? 1.0 : -1.0);
+    if (knowsData && add)
+    {
+        state_.data.push_back(point);
+        state_.dataSums = total;
+    }
+    else if (const auto found = std::ranges::find(state_.data, point); knowsData && found != state_.data.end())
+    {
+        state_.data.erase(found);
+        total = {};
+        for (const DataPoint& other : state_.data)
+            total.add(other, 1.0);
+        state_.dataSums = total;
+    }
+    state_.firstSum = firstSum();
+    setSums(total);
+    push(total.n, origin + " (number of points)");
 }
 
-void Calculator::addPoint(bool paired)
+Calculator::Spread Calculator::spread(double pointsNeeded) const
 {
-    state_.data.push_back(popPoint(paired));
-    state_.paired = paired;
-    state_.lastX = state_.data.back().x;
-}
+    const Sums total = sums();
+    if (total.n < pointsNeeded)
+        throw CalcError(std::format("needs at least {} data point{}", pointsNeeded, pointsNeeded == 1.0 ? "" : "s"));
 
-void Calculator::removePoint(bool paired)
-{
-    const DataPoint point = popPoint(paired);
-    const auto found = std::ranges::find(state_.data, point);
-    if (found == state_.data.end())
-        throw CalcError("not in the data");
-    state_.data.erase(found);
-    state_.lastX = point.x;
-}
-
-Calculator::Spread Calculator::spread(std::size_t pointsNeeded, bool pairsNeeded) const
-{
     const auto& data = state_.data;
-    if (pairsNeeded && !data.empty() && !state_.paired)
-        throw CalcError("needs pairs of values, added with sum+");
-    if (data.size() < pointsNeeded)
-        throw CalcError(std::format("needs at least {} data point{}", pointsNeeded, pointsNeeded == 1 ? "" : "s"));
+    if (data.empty() || total != state_.dataSums)
+    {
+        // The sums come from an earlier session, or something else changed them. What is
+        // left of numbers that are nearly the same is only rounding error.
+        const auto difference = [&](double products, double a, double b, double size)
+        {
+            const double result = products - a * b / total.n;
+            return std::fabs(result) <= 1e-14 * size ? 0.0 : result;
+        };
+        const double xx = std::max(difference(total.xx, total.x, total.x, total.xx), 0.0);
+        const double yy = std::max(difference(total.yy, total.y, total.y, total.yy), 0.0);
+        return { total.x / total.n, total.y / total.n, xx, yy, difference(total.xy, total.x, total.y, std::sqrt(total.xx * total.yy)) };
+    }
 
     // Working from the first point keeps the answers exact if all the values are the same.
     const DataPoint& origin = data.front();
@@ -1453,58 +1948,69 @@ Calculator::Spread Calculator::spread(std::size_t pointsNeeded, bool pairsNeeded
     return result;
 }
 
-void Calculator::pushMeans()
+void Calculator::pushMeans(const std::string& origin)
 {
-    const Spread s = spread(1, false);
-    if (state_.paired)
-        push(s.meanY, "mean (y)");
-    push(s.meanX, state_.paired ? "mean (x)" : "mean");
+    const Spread s = spread(1.0);
+    if (!state_.singles)
+        push(s.meanY, origin + " (y)");
+    push(s.meanX, state_.singles ? origin : origin + " (x)");
 }
 
-void Calculator::pushDeviations()
+void Calculator::pushWeightedMean(const std::string& origin)
 {
-    const Spread s = spread(2, false);
-    const double freedom = static_cast<double>(state_.data.size()) - 1.0;
-    if (state_.paired)
-        push(std::sqrt(s.yy / freedom), "sdev (y)");
-    push(std::sqrt(s.xx / freedom), state_.paired ? "sdev (x)" : "sdev");
+    const Sums total = sums();
+    if (total.x == 0.0)
+        throw CalcError("needs data whose x values, the weights, do not add up to 0");
+    push(total.xy / total.x, origin);
 }
 
-void Calculator::pushLine()
+void Calculator::pushDeviations(const std::string& origin)
 {
-    const Spread s = spread(2, true);
+    const Spread s = spread(2.0);
+    const double freedom = sums().n - 1.0;
+    if (!state_.singles)
+        push(std::sqrt(s.yy / freedom), origin + " (y)");
+    push(std::sqrt(s.xx / freedom), state_.singles ? origin : origin + " (x)");
+}
+
+void Calculator::pushLine(const std::string& origin)
+{
+    const Spread s = spread(2.0);
     if (s.xx == 0.0)
         throw CalcError("all the x values are the same");
     const double slope = s.xy / s.xx;
-    push(slope, "linreg (slope)");
-    push(s.meanY - slope * s.meanX, "linreg (intercept)");
+    push(slope, origin + " (slope)");
+    push(s.meanY - slope * s.meanX, origin + " (intercept)");
 }
 
-double Calculator::estimate(double x) const
+// The y that belongs to an x on that line, or the other way round, with r above it.
+void Calculator::pushEstimate(bool ofY, const std::string& origin)
 {
-    const Spread s = spread(2, true);
-    if (s.xx == 0.0)
-        throw CalcError("all the x values are the same");
-    return s.meanY + s.xy / s.xx * (x - s.meanX);
+    const double from = popReal();
+    const double r = correlation();
+    const Spread s = spread(2.0);
+    const double result = ofY ? s.meanY + s.xy / s.xx * (from - s.meanX) : s.meanX + divide((from - s.meanY) * s.xx, s.xy);
+    push(r, origin + " (r)");
+    push(result, origin);
 }
 
 double Calculator::correlation() const
 {
-    const Spread s = spread(2, true);
+    const Spread s = spread(2.0);
     if (s.xx == 0.0 || s.yy == 0.0)
         throw CalcError(std::format("all the {} values are the same", s.xx == 0.0 ? "x" : "y"));
     return std::clamp(s.xy / (std::sqrt(s.xx) * std::sqrt(s.yy)), -1.0, 1.0);
 }
 
 // What n, i%, pv, pmt and fv do. As on the HP-12C, such a command stores the number
-// before it. Straight after another of them it works out its value instead, and also if
-// there is no number to store.
+// before it, which also stays on the stack. Straight after another of them it works out
+// its value instead, and also if there is no number to store.
 void Calculator::storeOrSolve(std::size_t index)
 {
     const FinancialValue& financial = FinancialValues[index];
     if (!state_.solveNext && !state_.stack.empty())
     {
-        storeFinancial(financial.value, [](double x) { return x; });
+        storeFinancial(financial.value, requireReal(top()));
         return;
     }
     const Answer answer = financial.solve(state_.loan);
@@ -1514,16 +2020,19 @@ void Calculator::storeOrSolve(std::size_t index)
     reportLoan_ = true;
 }
 
-void Calculator::storeFinancial(double Loan::* value, double (*convert)(double x))
+void Calculator::storeFinancial(double Loan::* value, double x)
 {
-    const double x = popReal();
-    const double converted = convert(x);
-    if (!std::isfinite(converted))
+    if (!std::isfinite(x))
         throw CalcError("result is infinite or too large");
-    state_.loan.*value = converted;
-    state_.lastX = x;
+    state_.loan.*value = x;
     state_.solveNext = true;
     reportLoan_ = true;
+}
+
+void Calculator::storeConverted(double Loan::* value, double converted, const std::string& origin)
+{
+    push(converted, origin);
+    storeFinancial(value, converted);
 }
 
 void Calculator::setPayAtStart(bool payAtStart)
@@ -1596,25 +2105,23 @@ void Calculator::pushSimpleInterest(const std::string& origin)
 
 void Calculator::addCashFlow(bool first)
 {
-    const double amount = popReal();
+    const double amount = requireReal(top());
     if (first)
         state_.cashFlows.clear();
     else if (state_.cashFlows.empty())
         state_.cashFlows.push_back({});  // nothing is paid now
     state_.cashFlows.push_back({ amount });
-    state_.lastX = amount;
     reportCashFlow_ = true;
 }
 
 void Calculator::repeatCashFlow()
 {
-    const double times = popReal();
+    const double times = requireReal(top());
     if (state_.cashFlows.empty())
         throw CalcError("needs a cash flow first, from cf0 or cfj");
     if (times < 1.0 || times != std::floor(times))
         throw CalcError("needs a whole number of times");
     state_.cashFlows.back().times = times;
-    state_.lastX = times;
     reportCashFlow_ = true;
 }
 
@@ -1677,18 +2184,42 @@ void Calculator::pushDays(const std::string& origin)
     push(daysBetween(from, to), std::format("{} ({} to {})", origin, dateAsText(from), dateAsText(to)));
 }
 
-std::string Calculator::financialReport() const
+std::vector<Calculator::NamedValue> Calculator::loanValues() const
+{
+    std::vector<NamedValue> values;
+    for (const FinancialValue& financial : FinancialValues)
+        values.push_back({ financial.name, format(state_.loan.*financial.value) });
+    return values;
+}
+
+std::string Calculator::loanReport() const
 {
     std::string text;
-    if (reportCashFlow_ && !state_.cashFlows.empty())
-        text += std::format("  cash flow {}\n", formatCashFlow(state_.cashFlows.size() - 1));
-    if (reportLoan_)
+    if (!reportLoan_)
+        return text;
+    for (const NamedValue& value : loanValues())
+        text += std::format("{}{} {}", text.empty() ? "" : "  ", value.name, value.text);
+    return text + (state_.loan.payAtStart ? "  beg" : "");
+}
+
+std::string Calculator::cashFlowReport() const
+{
+    if (!reportCashFlow_ || state_.cashFlows.empty())
+        return {};
+    return "cash flow " + formatCashFlow(state_.cashFlows.size() - 1);
+}
+
+std::string Calculator::displaySetting() const
+{
+    if (display_.mode == Display::Mode::Standard)
+        return "All digits";
+    const std::string places = std::format("{} decimal place{}", display_.places, display_.places == 1 ? "" : "s");
+    switch (display_.mode)
     {
-        for (const FinancialValue& financial : FinancialValues)
-            text += std::format("  {} {}", financial.name, format(state_.loan.*financial.value));
-        text += state_.loan.payAtStart ? "  beg\n" : "\n";
+    case Display::Mode::Scientific:  return "Scientific, " + places;
+    case Display::Mode::Engineering: return "Engineering, " + places;
+    default:                         return places;
     }
-    return text;
 }
 
 // Such as 3: 10000, 5 times.
@@ -1697,218 +2228,6 @@ std::string Calculator::formatCashFlow(std::size_t index) const
     const CashFlow& flow = state_.cashFlows[index];
     const std::string times = flow.times == 1.0 ? "" : std::format(", {} times", formatNumber(flow.times));
     return std::format("{}: {}{}", index, format(flow.amount), times);
-}
-
-std::shared_ptr<const Calculator::Program> Calculator::program(char name) const
-{
-    const auto found = programs_.find(name);
-    if (found == programs_.end())
-        throw CalcError("there is no such program");
-    return found->second;
-}
-
-// Runs the last of the programs, then goes on with the one that ran it, and so on. It
-// returns when none are left, or at a r/s, with the programs ready to go on from there.
-void Calculator::runFrames(std::vector<Frame>& frames)
-{
-    const Restored depth(depth_);
-    const auto deeper = [&](std::size_t programs)
-    {
-        depth_ += static_cast<int>(programs);
-        if (depth_ > MaxDepth)
-            throw ProgramError("stopped, because too many programs were running inside each other");
-    };
-    deeper(frames.size());
-
-    try
-    {
-        while (!frames.empty())
-        {
-            Frame& frame = frames.back();
-            const std::vector<Token>& steps = frame.program->steps;
-            if (frame.next >= steps.size() || isA<Command::ProgramEnd>(steps[frame.next]))
-            {
-                frames.pop_back();
-                --depth_;
-                continue;
-            }
-
-            const Token& token = steps[frame.next++];
-            if (isA<Command::ProgramStart>(token))
-                continue;
-            if (isA<Command::Pause>(token))
-                return;
-
-            if (isA<Command::Call>(token))
-            {
-                countStep();
-                if (!programs_.contains(token.argument))
-                    throw CalcError(std::format("gsb {}: there is no such program", token.argument));
-                deeper(1);
-                frames.push_back({ program(token.argument), token.argument });
-            }
-            else if (isA<Command::Jump>(token))
-            {
-                // To a label in this program, or else to the start of the program with that name.
-                countStep();
-                const char target = token.argument;
-                const auto label = std::ranges::find_if(steps, [&](const Token& other)
-                {
-                    return isA<Command::ProgramStart>(other) && other.argument == target;
-                });
-                if (label == steps.end() && !programs_.contains(target))
-                    throw CalcError(std::format("gto {}: there is no such label or program", target));
-                if (label != steps.end())
-                    frame.next = label - steps.begin() + 1;
-                else
-                    frame = { program(target), frame.name };
-            }
-            else if (!step(token))
-            {
-                ++frame.next;
-            }
-        }
-    }
-    catch (const ProgramError&)
-    {
-        throw;
-    }
-    catch (const CalcError& error)
-    {
-        if (frames.size() < 2)
-            throw;
-        throw CalcError(std::format("gsb {}: {}", frames.back().name, error.what()));
-    }
-}
-
-// Starts a program from the prompt.
-void Calculator::callProgram(char name)
-{
-    std::vector<Frame> frames{ { program(name), name } };
-    runAndMark(frames, std::format("gsb {}", name));
-    if (!frames.empty())
-        state_.waiting = std::move(frames);
-}
-
-// Goes on with the program that is waiting. If it fails, it still waits where it was.
-void Calculator::resumeProgram()
-{
-    if (state_.waiting.empty())
-        throw CalcError("no program is waiting");
-    reportWaiting_ = true;  // in case it fails
-    std::vector<Frame> frames = state_.waiting;
-    runAndMark(frames, "r/s");
-    state_.waiting = std::move(frames);
-}
-
-void Calculator::runAndMark(std::vector<Frame>& frames, const std::string& command)
-{
-    const std::vector<Entry> before = state_.stack;
-    runFrames(frames);
-    reportWaiting_ = !frames.empty();
-
-    // Whatever the program left is marked with the values that it used.
-    const auto [used, left] = std::ranges::mismatch(before, state_.stack);
-    std::string origin;
-    if (before.end() - used <= 3)
-    {
-        for (auto entry = used; entry != before.end(); ++entry)
-            origin += formatNumber(entry->value) + ' ';
-    }
-    origin += command;
-    for (auto entry = left; entry != state_.stack.end(); ++entry)
-        entry->origin = origin;
-}
-
-// What a program gives for x. As on the HP-15C, the program finds x on several
-// levels of the stack, so that it can use it more than once.
-double Calculator::valueOfProgram(char name, double x)
-{
-    struct Restore
-    {
-        Calculator& calculator;
-        std::vector<Entry> stack;
-        Number lastX;
-        bool complexMode;
-
-        ~Restore()
-        {
-            calculator.state_.stack = std::move(stack);
-            calculator.state_.lastX = lastX;
-            calculator.state_.complexMode = complexMode;
-        }
-    };
-
-    const Restore restore{ *this, std::exchange(state_.stack, std::vector<Entry>(4, Entry{ x, {} })), state_.lastX, state_.complexMode };
-    state_.solveNext = false;
-    std::vector<Frame> frames{ { program(name), name } };
-    runFrames(frames);
-    if (!frames.empty())
-        throw ProgramError("a program cannot stop at a r/s while solve or area is running it");
-    if (state_.stack.empty())
-        throw CalcError("the program leaves nothing on the stack");
-    if (state_.stack.back().value.imag() != 0.0)
-        throw CalcError("the program gives a complex number; end it with re or im to use one part");
-    return state_.stack.back().value.real();
-}
-
-void Calculator::solve(char name, const std::string& origin)
-{
-    program(name);  // complain now if there is none
-    const double x = popReal();
-    const double y = popReal();
-
-    std::string failure;
-    const auto root = findRoot([&](double at)
-    {
-        try
-        {
-            return valueOfProgram(name, at);
-        }
-        catch (const ProgramError&)
-        {
-            throw;
-        }
-        catch (const CalcError& error)
-        {
-            if (at == x || at == y)  // one of the guesses, so worth explaining
-                failure = std::format(" (at x = {}, {})", formatNumber(at), error.what());
-            return NotANumber;
-        }
-    }, y, x);
-
-    if (!root)
-        throw CalcError("no root found" + failure);
-    push(*root, origin);
-    state_.lastX = x;
-}
-
-void Calculator::integrateProgram(char name, const std::string& origin)
-{
-    program(name);
-    const double x = popReal();
-    const double y = popReal();
-
-    const auto integral = integrate([&](double at)
-    {
-        try
-        {
-            return valueOfProgram(name, at);
-        }
-        catch (const ProgramError&)
-        {
-            throw;
-        }
-        catch (const CalcError& error)
-        {
-            throw CalcError(std::format("at x = {}, {}", formatNumber(at), error.what()));
-        }
-    }, y, x);
-
-    if (!integral)
-        throw CalcError("cannot get an accurate answer between these limits");
-    push(*integral, origin);
-    state_.lastX = x;
 }
 
 double Calculator::quarterTurn() const
@@ -1950,14 +2269,30 @@ Calculator::Number Calculator::toRectangular(Number value) const
     return value.real() * Number(cosine(value.imag()), sine(value.imag()));
 }
 
-std::string Calculator::format(Number value) const
+std::string Calculator::format(const Value& value) const
 {
-    return formatPart(value.real()) + formatImaginary(value);
+    if (!value.isMatrix())
+        return formatPart(value.number().real()) + formatImaginary(value.number());
+    const Matrix& matrix = state_.matrices[value.matrix()];
+    return std::format("{}{} {} x {}", matrixName(value.matrix()), matrix.isDecomposed() ? "--" : " ", matrix.rows(), matrix.columns());
 }
 
-std::string Calculator::formatInColumn(Number value) const
+std::string Calculator::formatFully(const Value& value)
 {
-    return std::format("{:>22}{}", formatPart(value.real()), formatImaginary(value));
+    return formatNumber(value);
+}
+
+std::string Calculator::levelName(std::size_t level)
+{
+    constexpr std::string_view Names = "XYZT";
+    return level <= Names.size() ? std::string(1, Names[level - 1]) : std::to_string(level);
+}
+
+std::string Calculator::formatInColumn(const Value& value) const
+{
+    if (value.isMatrix())
+        return std::format("{:>22}", format(value));
+    return std::format("{:>22}{}", formatPart(value.number().real()), formatImaginary(value.number()));
 }
 
 std::string Calculator::formatImaginary(Number value) const
@@ -1989,7 +2324,7 @@ double Calculator::roundToDisplay(double value) const
 std::string Calculator::memoryList() const
 {
     std::string text;
-    for (std::size_t i = 0; i < state_.registers.size(); ++i)
+    for (int i = 0; i < static_cast<int>(state_.registers.size()); ++i)
     {
         if (state_.registers[i] == 0.0)
             continue;
@@ -1998,33 +2333,43 @@ std::string Calculator::memoryList() const
         text += std::format("{:>4}: {}\n", registerName(i), formatInColumn(state_.registers[i]));
     }
 
-    if (!state_.data.empty())
+    std::string matrices;
+    for (int matrix = 0; matrix < MatrixCount; ++matrix)
     {
-        DataPoint sum;
-        DataPoint squares;
-        double products = 0.0;
-        for (const auto& [x, y] : state_.data)
-        {
-            sum = { sum.x + x, sum.y + y };
-            squares = { squares.x + x * x, squares.y + y * y };
-            products += x * y;
-        }
+        if (!state_.matrices[matrix].isEmpty())
+            matrices += std::format("  {}\n{}", format(Value::ofMatrix(matrix)), matrixText(matrix));
+    }
+    if (state_.resultMatrix != 0)
+        matrices += std::format("  Results go to {}\n", matrixName(state_.resultMatrix));
+    if (!matrices.empty())
+        text += "Matrices\n" + matrices;
 
-        text += "Statistics\n";
-        const auto line = [&](std::string_view name, const std::string& value)
+    // Something else may have been stored in the registers of the sums.
+    const auto isReal = [](const Value& value) { return !value.isMatrix() && value.number().imag() == 0.0; };
+    if (state_.firstSum != 0 && std::ranges::all_of(std::span(state_.registers).subspan(state_.firstSum, 6), isReal))
+    {
+        const Sums total = sums();
+        text += std::format("Statistics, in registers {} to {}\n", state_.firstSum, state_.firstSum + 5);
+        const auto line = [&](std::string_view name, double value)
         {
-            text += std::format("  {:<11}{:>15}\n", name, value);
+            text += std::format("  {:<11}{:>15}\n", name, format(value));
         };
-        line(state_.paired ? "pairs" : "values", std::to_string(state_.data.size()));
-        line("sum x", format(sum.x));
-        line("sum x^2", format(squares.x));
-        if (state_.paired)
+        line("points", total.n);
+        line("sum x", total.x);
+        line("sum x^2", total.xx);
+        if (!state_.singles)
         {
-            line("sum y", format(sum.y));
-            line("sum y^2", format(squares.y));
-            line("sum xy", format(products));
+            line("sum y", total.y);
+            line("sum y^2", total.yy);
+            line("sum xy", total.xy);
         }
     }
+
+    std::string flags;
+    for (int i = 0; i < 10; ++i)
+        flags += flag(i) ? std::format(" {}", i) : "";
+    if (!flags.empty())
+        text += "Flags that are set\n " + flags + '\n';
 
     if (state_.loan != Loan{})
     {
@@ -2041,60 +2386,108 @@ std::string Calculator::memoryList() const
     for (std::size_t i = 0; i < state_.cashFlows.size(); ++i)
         text += std::format("  {}\n", formatCashFlow(i));
 
-    if (!programs_.empty())
-        text += "Programs\n";
-    for (const auto& [name, stored] : programs_)
-        text += std::format("  lbl {} {} rtn\n", name, stored->text);
-    return text;
+    return text + programList();
+}
+
+std::string Calculator::registerName(int index)
+{
+    if (index >= NumberedRegisters)
+        return argumentName({ Argument::Kind::Letter, index - NumberedRegisters });
+    return index < 20 ? argumentName({ Argument::Kind::Number, index }) : std::to_string(index);
 }
 
 std::map<std::string, std::string> Calculator::stored() const
 {
     std::map<std::string, std::string> items;
-    for (std::size_t i = 0; i < state_.registers.size(); ++i)
+    for (int i = 0; i < static_cast<int>(state_.registers.size()); ++i)
     {
-        const Number value = state_.registers[i];
+        const Value& value = state_.registers[i];
         if (value == 0.0)
             continue;
         // With every digit, and as it would be typed: 3 or 3 4 i.
-        std::string& text = items[std::format("register {}", registerName(i))];
-        text = std::format("{}", value.real());
-        if (value.imag() != 0.0)
-            text += std::format(" {} i", value.imag());
+        std::string& text = items["register " + registerName(i)];
+        if (value.isMatrix())
+        {
+            text = argumentName({ Argument::Kind::Matrix, value.matrix() });
+            continue;
+        }
+        text = std::format("{}", value.number().real());
+        if (value.number().imag() != 0.0)
+            text += std::format(" {} i", value.number().imag());
     }
-    for (const auto& [name, stored] : programs_)
-        items[std::format("program {}", name)] = stored->text;
+    for (int matrix = 0; matrix < MatrixCount; ++matrix)
+    {
+        if (!state_.matrices[matrix].isEmpty())
+            items[argumentName({ Argument::Kind::Matrix, matrix })] = storedMatrix(state_.matrices[matrix]);
+    }
+    if (state_.resultMatrix != 0)
+        items["result matrix"] = argumentName({ Argument::Kind::Letter, state_.resultMatrix });
+    items["program 15c"] = programText(*state_.scientific.lines);
+    items["program 12c"] = programText(*state_.financial.lines);
     return items;
 }
 
-bool Calculator::restore(std::string_view name, std::string_view text)
+std::vector<std::string> Calculator::restore(const std::map<std::string, std::string>& items)
 {
-    const char letter = name.empty() ? '\0' : name.back();
-    if (!isDigit(letter) && !isLetter(letter))
-        return false;
-
-    if (name == std::format("register {}", letter))
+    std::vector<std::string> unknown;
+    std::map<char, Lines> oldPrograms;
+    const auto readRegister = [&](std::string_view name, std::string_view text)
     {
-        const std::vector<Token> tokens = tokenize(text);
+        int index = 0;
+        while (index < static_cast<int>(state_.registers.size()) && registerName(index) != name)
+            ++index;
+        if (index == static_cast<int>(state_.registers.size()))
+            return false;
+        if (const std::optional<int> matrix = readMatrixName(text))
+        {
+            state_.registers[index] = Value::ofMatrix(*matrix);
+            return true;
+        }
+        const std::vector<Token> tokens = split(text, Model::Scientific, false);
         const auto isNumber = [](const Token& token) { return token.kind == Token::Kind::Number; };
         const bool isComplex = tokens.size() == 3 && tokens[2].command == find("i");
         if ((tokens.size() != 1 && !isComplex) || !isNumber(tokens[0]) || (isComplex && !isNumber(tokens[1])))
             return false;
-        storage(letter) = { tokens[0].value, isComplex ? tokens[1].value : 0.0 };
-        undo_.registers = state_.registers;  // so that undo does not take it away
+        state_.registers[index] = Number(tokens[0].value, isComplex ? tokens[1].value : 0.0);
         return true;
-    }
-
-    if (name == std::format("program {}", letter))
+    };
+    const auto readLines = [&](std::string_view text, Model model, ProgramMemory& memory)
     {
-        const std::vector<Token> tokens = tokenize(std::format("lbl {} {} rtn", letter, text));
-        if (tokens.size() < 3 || !std::ranges::all_of(tokens, &std::string::empty, &Token::error)
-            || endOfProgram(tokens.begin() + 1, tokens.end()) != tokens.end() - 1)
+        Lines lines;
+        if (!readProgram(text, model, lines))
             return false;
-        programs_[letter] = std::make_shared<const Program>(std::vector<Token>(tokens.begin() + 1, tokens.end() - 1), std::string(text));
+        memory = { std::make_shared<const Lines>(std::move(lines)) };
         return true;
+    };
+
+    for (const auto& [item, text] : items)
+    {
+        const std::string_view name = item;
+        constexpr std::string_view RegisterItem = "register ";
+        constexpr std::string_view ProgramItem = "program ";
+        bool understood = false;
+        if (name.starts_with(RegisterItem))
+            understood = readRegister(name.substr(RegisterItem.size()), text);
+        else if (const std::optional<int> matrix = readMatrixName(name))
+            understood = readMatrix(text, state_.matrices[*matrix]);
+        else if (name == "result matrix" && text.size() == 1 && isMatrixLetter(text.front()))
+        {
+            state_.resultMatrix = text.front() - 'a';
+            understood = true;
+        }
+        else if (name == "program 15c")
+            understood = readLines(text, Model::Scientific, state_.scientific);
+        else if (name == "program 12c")
+            understood = readLines(text, Model::Financial, state_.financial);
+        else if (name.starts_with(ProgramItem) && name.size() == ProgramItem.size() + 1)
+            understood = readProgram(text, Model::Scientific, oldPrograms[name.back()]);  // from CCalc 1.3 or earlier
+        if (!understood)
+            unknown.push_back(item);
     }
-    return false;
+    if (!items.contains("program 15c") && !oldPrograms.empty())
+        state_.scientific = { std::make_shared<const Lines>(convertPrograms(oldPrograms)) };
+    undo_ = state_;  // so that undo does not take it away
+    return unknown;
 }
 
 std::string Calculator::commandHelp()
@@ -2117,12 +2510,14 @@ std::string Calculator::commandHelp()
         std::string names(command.name);
         if (!command.alias.empty())
             names += std::format(", {}", command.alias);
-        switch (command.argument())
+        using enum Command::Takes;
+        switch (command.takes())
         {
-        case Command::Argument::Digit:    names += " n"; break;
-        case Command::Argument::Register: names += " r"; break;
-        case Command::Argument::Program:  names += " p"; break;
-        default: break;
+        case Nothing: break;
+        case Digit: case DigitOrIndex: names += " n"; break;
+        case Register: case RegisterOrRandom: case RegisterOrMore: names += " r"; break;
+        case MatrixName: case MatrixOrIndex: case MatrixElement: names += " m"; break;
+        default: names += " p"; break;
         }
         text += leftColumn
             ? std::format("  {:<11}{:<27}", names, command.help)

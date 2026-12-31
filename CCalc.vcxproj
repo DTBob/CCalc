@@ -81,6 +81,8 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
+      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -102,6 +104,8 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
+      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -119,6 +123,8 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
+      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -140,6 +146,8 @@
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SubSystem>Console</SubSystem>
       <StackReserveSize>8388608</StackReserveSize>
+      <AdditionalDependencies>d2d1.lib;delayimp.lib;dwmapi.lib;dwrite.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <DelayLoadDLLs>d2d1.dll;dwmapi.dll;dwrite.dll;user32.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
     <Manifest>
@@ -151,18 +159,39 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Calculator.cpp" />
+    <ClCompile Include="Canvas.cpp" />
     <ClCompile Include="Finance.cpp" />
+    <ClCompile Include="Graph.cpp" />
+    <ClCompile Include="GraphView.cpp" />
+    <ClCompile Include="InputLine.cpp" />
+    <ClCompile Include="Keypad.cpp" />
     <ClCompile Include="LineEditor.cpp" />
+    <ClCompile Include="Matrix.cpp" />
+    <ClCompile Include="MatrixCommands.cpp" />
     <ClCompile Include="MemoryFile.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="Numerics.cpp" />
+    <ClCompile Include="Programs.cpp" />
+    <ClCompile Include="Session.cpp" />
+    <ClCompile Include="TextGraph.cpp" />
+    <ClCompile Include="Window.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Calculator.h" />
+    <ClInclude Include="Command.h" />
+    <ClInclude Include="Canvas.h" />
     <ClInclude Include="Finance.h" />
+    <ClInclude Include="Graph.h" />
+    <ClInclude Include="GraphView.h" />
+    <ClInclude Include="InputLine.h" />
+    <ClInclude Include="Keypad.h" />
     <ClInclude Include="LineEditor.h" />
+    <ClInclude Include="Matrix.h" />
     <ClInclude Include="MemoryFile.h" />
     <ClInclude Include="Numerics.h" />
+    <ClInclude Include="Session.h" />
+    <ClInclude Include="TextGraph.h" />
+    <ClInclude Include="Window.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="CCalc.rc" />

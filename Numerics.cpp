@@ -269,20 +269,50 @@ namespace
     }
 }
 
-std::optional<double> findRoot(const Function& f, double first, double second)
+RootSearch findRoot(const Function& f, double first, double second)
 {
+    std::vector<Point> tried;
+    const Function watched = [&](double x)
+    {
+        const double y = f(x);
+        if (std::isfinite(y))
+            tried.push_back({ x, y });
+        return y;
+    };
     if (first == second)
         second = first == 0.0 ? 0.01 : first * 1.01;
-    const auto root = search(f, sample(f, first), sample(f, second));
-    return root ? std::optional(tidy(f, *root)) : std::nullopt;
+    const auto root = search(watched, sample(watched, first), sample(watched, second));
+
+    RootSearch result;
+    if (root)
+    {
+        result.found = true;
+        result.x = tidy(watched, *root);
+        result.value = f(result.x);
+    }
+    else if (const auto best = std::ranges::min_element(tried, {}, [](const Point& point) { return std::fabs(point.y); }); best != tried.end())
+    {
+        result.x = best->x;
+        result.value = best->y;
+    }
+
+    // The nearest of the others, which shows how close the search has come.
+    result.previous = result.x;
+    for (const Point& point : tried)
+    {
+        const double distance = std::fabs(point.x - result.x);
+        if (distance != 0.0 && (result.previous == result.x || distance < std::fabs(result.previous - result.x)))
+            result.previous = point.x;
+    }
+    return result;
 }
 
-std::optional<double> integrate(const Function& f, double from, double to)
+std::optional<Integral> integrate(const Function& f, double from, double to)
 {
     constexpr int FirstPieces = 8;
     constexpr std::size_t MaxPieces = 4000;
     if (from == to)
-        return 0.0;
+        return Integral{};
 
     std::vector<Piece> pieces;
     for (int i = 0; i < FirstPieces; ++i)
@@ -321,9 +351,10 @@ std::optional<double> integrate(const Function& f, double from, double to)
 
     if (!std::isfinite(total) || !(error <= 1e-6 * size))
         return std::nullopt;
+    const double uncertainty = roundToDigits(std::max(error, 1e-15 * size), 2);
     if (std::fabs(total) <= std::max(error, 1e-15 * size))
-        return 0.0;  // no more than rounding error
+        return Integral{ 0.0, uncertainty };  // no more than rounding error
     if (error > 1e-14 * std::fabs(total))
-        return roundToDigits(total, static_cast<int>(std::ceil(std::log10(std::fabs(total))) - std::ceil(std::log10(error))));
-    return total;
+        total = roundToDigits(total, static_cast<int>(std::ceil(std::log10(std::fabs(total))) - std::ceil(std::log10(error))));
+    return Integral{ total, uncertainty };
 }

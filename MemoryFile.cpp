@@ -84,7 +84,7 @@ MemoryFile::Values MemoryFile::read() const
 
     std::ifstream file;
     if (!retry([&] { file.clear(); file.open(path_); return file.is_open(); }))
-        throw std::runtime_error("the file with the saved registers and programs cannot be read");
+        throw std::runtime_error("the file with the saved registers, matrices and programs cannot be read");
 
     Values values;
     std::string line;
@@ -99,14 +99,14 @@ MemoryFile::Values MemoryFile::read() const
         values[trim(text.substr(0, equals))] = equals == std::string::npos ? "" : trim(text.substr(equals + 1));
     }
     if (file.bad())
-        throw std::runtime_error("the file with the saved registers and programs cannot be read");
+        throw std::runtime_error("the file with the saved registers, matrices and programs cannot be read");
     return values;
 }
 
 void MemoryFile::write(const Values& before, const Values& after) const
 {
     if (path_.empty())
-        throw std::runtime_error("there is nowhere to save the registers and programs");
+        throw std::runtime_error("there is nowhere to save the registers, matrices and programs");
 
     const Turn turn;
     Values values = read();
@@ -128,7 +128,7 @@ void MemoryFile::write(const Values& before, const Values& after) const
     std::filesystem::path unfinished = path_;
     unfinished += L".new";
     std::ofstream file(unfinished);
-    file << "# CCalc keeps registers and programs here, and rewrites this file when they change.\n";
+    file << "# CCalc keeps registers, matrices and programs here, and rewrites this file when they change.\n";
     for (const auto& [name, value] : values)
         file << name << " = " << value << '\n';
     file.close();
@@ -136,6 +136,6 @@ void MemoryFile::write(const Values& before, const Values& after) const
     if (!file || !retry([&] { std::filesystem::rename(unfinished, path_, error); return !error; }))
     {
         std::filesystem::remove(unfinished, error);
-        throw std::runtime_error("the registers and programs could not be saved");
+        throw std::runtime_error("the registers, matrices and programs could not be saved");
     }
 }

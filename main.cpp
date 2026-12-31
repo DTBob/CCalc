@@ -1,139 +1,132 @@
-#include "Calculator.h"
+#include "InputLine.h"
 #include "LineEditor.h"
-#include "MemoryFile.h"
-
-#include <algorithm>
-#include <cctype>
-#include <format>
-#include <iostream>
-#include <stdexcept>
-#include <string>
-#include <string_view>
-#include <vector>
+#include "Session.h"
+#include "TextGraph.h"
+#include "Window.h"
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
+#include <chrono>
+#include <format>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 namespace
 {
-    constexpr std::size_t MaxLevelsShown = 10;
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
 
-    // Handled here instead of by the calculator, and only when alone on a line.
-    constexpr Calculator::Suggestion ConsoleCommands[] = {
-        { "help", "list the commands" },
-        { "mem", "show what is stored" },
-        { "quit", "leave the calculator" },
-        { "exit", "leave the calculator" },
+    constexpr std::size_t MaxLevelsShown = 10;
+    constexpr int MaxRowsShown = 20;  // of a matrix
+
+    // Of a graph. In a console it is smaller or larger, to suit the size of that.
+    constexpr int GraphColumns = 72;
+    constexpr int GraphRows = 18;
+
+    // Lets the user stop a program that is running, and shows x where the program pauses.
+    class ProgramWatcher
+    {
+    public:
+        ProgramWatcher(Calculator& calculator, bool interactive) : calculator_(calculator), interactive_(interactive)
+        {
+            Calculator::Listener listener;
+            listener.pause = [this] { return pause(); };
+            if (interactive_)
+                listener.stopWanted = [this] { return stopWanted(); };
+            before_ = calculator_.listen(listener);
+        }
+
+        ~ProgramWatcher() { calculator_.listen(before_); }
+
+        ProgramWatcher(const ProgramWatcher&) = delete;
+        ProgramWatcher& operator=(const ProgramWatcher&) = delete;
+
+        // Keys that were pressed before the line runs do not stop it.
+        void start()
+        {
+            started_ = Clock::now();
+            keysBefore_ = interactive_ ? keysWaiting() : 0;
+        }
+
+        void finish()
+        {
+            if (std::exchange(saysRunning_, false))
+                std::cout << "\r\x1b[K";
+        }
+
+    private:
+        static std::size_t keysWaiting()
+        {
+            const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+            DWORD count = 0;
+            if (!GetNumberOfConsoleInputEvents(input, &count) || count == 0)
+                return 0;
+            std::vector<INPUT_RECORD> records(count);
+            PeekConsoleInputW(input, records.data(), count, &count);
+            return std::count_if(records.begin(), records.begin() + count, [](const INPUT_RECORD& record)
+            {
+                if (record.EventType != KEY_EVENT || !record.Event.KeyEvent.bKeyDown)
+                    return false;
+                const WORD key = record.Event.KeyEvent.wVirtualKeyCode;
+                return key != VK_SHIFT && key != VK_CONTROL && key != VK_MENU && key != VK_CAPITAL;
+            });
+        }
+
+        // The key that stops a program does nothing else.
+        bool keyPressed() const
+        {
+            if (keysWaiting() <= keysBefore_)
+                return false;
+            FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+            return true;
+        }
+
+        bool stopWanted()
+        {
+            const Clock::time_point now = Clock::now();
+            if (now - lastLook_ < 30ms)
+                return false;
+            lastLook_ = now;
+            if (!saysRunning_ && now - started_ > 500ms)
+            {
+                std::cout << "  Running. Press any key to stop." << std::flush;
+                saysRunning_ = true;
+            }
+            return keyPressed();
+        }
+
+        bool pause()
+        {
+            finish();
+            if (!calculator_.stack().empty())
+                std::cout << "  " << calculator_.format(calculator_.stack().back().value) << std::endl;
+            for (const Clock::time_point end = Clock::now() + 1s; interactive_ && Clock::now() < end; Sleep(20))
+            {
+                if (keyPressed())
+                    return true;
+            }
+            started_ = Clock::now();
+            return false;
+        }
+
+        Calculator& calculator_;
+        Calculator::Listener before_;
+        bool interactive_;
+        bool saysRunning_ = false;
+        std::size_t keysBefore_ = 0;
+        Clock::time_point started_;
+        Clock::time_point lastLook_;
     };
 
-    std::string toLower(std::string text)
-    {
-        std::ranges::transform(text, text.begin(),
-            [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
-        return text;
-    }
-
-    // Trims the line and makes it lower case.
-    std::string normalize(const std::string& line)
-    {
-        constexpr const char* Blanks = " \t\r";
-        const std::size_t first = line.find_first_not_of(Blanks);
-        if (first == std::string::npos)
-            return {};
-        return toLower(line.substr(first, line.find_last_not_of(Blanks) - first + 1));
-    }
-
-    // ANSI colour codes; 0 is the console's normal colour.
-    int colourOf(Calculator::Token::Kind kind)
-    {
-        using Kind = Calculator::Token::Kind;
-        switch (kind)
-        {
-        case Kind::Number:   return 96;  // cyan
-        case Kind::Operator: return 95;  // magenta
-        case Kind::Function: return 93;  // yellow
-        case Kind::Constant: return 92;  // green
-        case Kind::Invalid:  return 91;  // red
-        default:             return 0;
-        }
-    }
-
-    std::vector<LineEditor::Span> highlight(const std::string& line)
-    {
-        using Kind = Calculator::Token::Kind;
-
-        const std::string whole = normalize(line);
-        bool startsConsoleCommand = false;
-        for (const auto& command : ConsoleCommands)
-        {
-            if (whole == command.name)
-                return { { 0, line.size(), colourOf(Kind::Function) } };
-            startsConsoleCommand |= command.name.starts_with(whole);
-        }
-        if (whole == "?")
-            return { { 0, line.size(), colourOf(Kind::Function) } };
-
-        std::vector<LineEditor::Span> spans;
-        for (const auto& token : Calculator::tokenize(toLower(line)))
-        {
-            const bool unfinished = token.kind == Kind::Invalid && startsConsoleCommand;
-            spans.push_back({ token.begin, token.length, colourOf(unfinished ? Kind::Unfinished : token.kind) });
-        }
-        return spans;
-    }
-
-    // Offers the commands that start with the name just before the cursor.
-    LineEditor::Completion complete(const std::string& line, std::size_t cursor)
-    {
-        const std::string typed = toLower(line.substr(0, cursor));
-        const auto tokens = Calculator::tokenize(typed);
-        if (tokens.empty() || tokens.back().begin + tokens.back().length != cursor)
-            return {};
-        if (cursor < line.size() && std::isalnum(static_cast<unsigned char>(line[cursor])))
-            return {};  // in the middle of a name
-
-        LineEditor::Completion completion;
-        completion.begin = tokens.back().begin;
-        const std::string word = typed.substr(completion.begin);
-        if (!std::isalpha(static_cast<unsigned char>(word.front())))
-            return {};
-
-        const auto offer = [&](const Calculator::Suggestion& suggestion)
-        {
-            completion.options.push_back({ std::string(suggestion.name), std::string(suggestion.help) });
-        };
-        std::ranges::for_each(Calculator::suggestions(word), offer);
-        for (const auto& command : ConsoleCommands)
-        {
-            if (normalize(line) == word && command.name.starts_with(word))
-                offer(command);
-        }
-        std::ranges::sort(completion.options, {}, &LineEditor::Option::text);
-
-        if (completion.options.size() == 1 && completion.options.front().text == word)
-            return {};  // nothing left to add
-        return completion;
-    }
-
-    // What F1 to F10 type. They follow the order of the digits on the keyboard.
-    std::vector<std::string> functionKeys()
-    {
-        std::vector<std::string> commands;
-        for (const char program : std::string_view("1234567890"))
-            commands.push_back(std::format("gsb {}", program));
-        return commands;
-    }
-
-    // Runs a line without waiting for Enter once more typing could not change it.
-    // quit and exit do wait, because leaving loses the stack.
-    bool runsAtOnce(const std::string& line)
-    {
-        const std::string whole = normalize(line);
-        return whole == "help" || whole == "?" || whole == "mem" || Calculator::readyToRun(toLower(line));
-    }
-
-    // Shows each value with the operation that gave it, if any.
+    // Shows each value with the operation that gave it, if any, and all of a matrix in x.
     void printStack(const Calculator& calculator, bool useColour)
     {
         const auto& stack = calculator.stack();
@@ -149,135 +142,116 @@ namespace
         for (std::size_t level = shown; level > 0; --level)
         {
             const Calculator::Entry& entry = stack[stack.size() - level];
-            std::cout << std::format("{:>4}: {}", level, calculator.formatInColumn(entry.value));
+            std::cout << std::format("{:>4}: {}", Calculator::levelName(level), calculator.formatInColumn(entry.value));
             if (!entry.origin.empty())
                 std::cout << "   " << (useColour ? "\x1b[90m" : "") << entry.origin << (useColour ? "\x1b[0m" : "");
             std::cout << '\n';
         }
-    }
-
-    std::string promptFor(const Calculator& calculator)
-    {
-        std::string text;
-        switch (calculator.angleMode())
+        if (const Calculator::Value& x = stack.back().value; x.isMatrix())
         {
-        case Calculator::AngleMode::Radians:  text = "RAD"; break;
-        case Calculator::AngleMode::Gradians: text = "GRAD"; break;
-        default:                              text = "DEG"; break;
+            const std::string elements = calculator.matrixText(x.matrix());
+            const bool isShort = std::ranges::count(elements, '\n') <= MaxRowsShown;
+            std::cout << (isShort ? elements : "      mem shows its elements\n");
         }
-        return text + (calculator.complexMode() ? " COMPLEX> " : "> ");
     }
 
-    void printHelp()
+    // Terminals such as Windows Terminal find characters in other fonts if their own does
+    // not have them. The older console of Windows, which has a window of its own, does not.
+    bool canShowBraille()
     {
-        std::cout <<
-            "\n"
-            "Type a number and press Enter to put it on the stack. A command runs as soon\n"
-            "as it is complete, so 100 Enter 200+ gives 300. Press Space or Enter after a\n"
-            "name that could be longer, such as sin (or sinh), and after a - that could\n"
-            "start a negative number.\n"
-            "\n"
-            "Spaces are only needed between two numbers, and between a name and a number\n"
-            "or name after it:  30sin   2 3 4*+   9 sqrt 2*\n"
-            "x is level 1 (the last value entered) and y is level 2. Beside each value on\n"
-            "the stack is the operation that gave it.\n"
-            "\n"
-            "Some commands need one more character: n is a digit, and r and p are a digit\n"
-            "or a letter.  fix 2   5 sto a   rcl a\n"
-            "A program is a line of steps with a name. This one is x squared minus 2, and\n"
-            "solve finds where it is 0:  lbl a sq 2 - rtn   1 2 solve a\n"
-            "In a program, the step after a test such as x<0? is skipped if the test is\n"
-            "false, and gto jumps to a lbl. This one counts down from x and adds up:\n"
-            "  lbl s sto i drop 0 lbl b rcl i + dse i gto b rtn   10 gsb s\n"
-            "A program stops at r/s so that you can type a number. Then r/s goes on:\n"
-            "  lbl t 0 lbl b r/s + gto b rtn   gsb t   5 r/s   7 r/s\n"
-            "3 4 i is the complex number 3 + 4i. In complex mode, -1 sqrt has an answer,\n"
-            "and sin, cos and so on work in radians.\n"
-            "This loan is for 30 years at 6% a year, so pmt gives the monthly payment:\n"
-            "  30 years 6 apr 250000 pv 0 fv pmt\n"
-            "n, i%, pv, pmt and fv store the number before them. Straight after another of\n"
-            "these they work out their own value. Money you pay out is negative.\n"
-            "Registers and programs are still there the next time you start CCalc.\n"
-            "\n"
-            << Calculator::commandHelp() <<
-            "Other\n"
-            "  Enter      on an empty line, copies level 1. The first Enter after a\n"
-            "             command that ran by itself is ignored.\n"
-            "  Tab        finish the name being typed; again for the next one listed\n"
-            "  Up, Down   go back to earlier lines\n"
-            "  F1 to F9   run programs 1 to 9: F1 is short for gsb 1. F10 runs program 0.\n"
-            "  mem        show the registers, statistics, programs and financial values\n"
-            "  help, ?    this list\n"
-            "  quit, exit leave the calculator\n"
-            "\n"
-            "From a command prompt, ccalc 100 200 + prints 300 and exits. Put the\n"
-            "expression in quotes if it uses characters special to your shell, such\n"
-            "as ^ in cmd or * in bash:  ccalc \"2 10^\"\n"
-            "\n";
+        wchar_t name[32] = L"";
+        GetClassNameW(GetConsoleWindow(), name, static_cast<int>(std::size(name)));
+        return std::wstring_view(name) == L"PseudoConsoleWindow";
     }
 
-    // Puts back the registers and programs of earlier sessions.
-    void restoreMemory(Calculator& calculator, const MemoryFile& memory)
+    void printGraph(const Graph& graph, bool isConsole)
     {
+        if (!isConsole)
+        {
+            const std::wstring text = textGraph(graph, GraphColumns, GraphRows, TextStyle::Plain);
+            std::string plain;
+            std::ranges::transform(text, std::back_inserter(plain), [](wchar_t c) { return static_cast<char>(c); });
+            std::cout << plain;
+            return;
+        }
+
+        // The last column stays free, because writing there could wrap, and some rows do too, for
+        // the labels and the stack.
+        const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        GetConsoleScreenBufferInfo(output, &info);
+        const int columns = std::clamp(info.srWindow.Right - info.srWindow.Left, 30, 100);
+        const int rows = std::clamp(info.srWindow.Bottom - info.srWindow.Top - 8, 6, 24);
+        const std::wstring text = textGraph(graph, columns, rows, canShowBraille() ? TextStyle::Braille : TextStyle::Blocks);
+        std::cout << std::flush;
+        DWORD written = 0;
+        WriteConsoleW(output, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    }
+
+    void printOutcome(const Session::Outcome& outcome, const Calculator& calculator, bool useColour)
+    {
+        using Kind = Session::Outcome::Kind;
+        if (outcome.showsGraph)
+            printGraph(*calculator.graph(), useColour);
+        if (!outcome.error.empty())
+            std::cout << "  Error: " << outcome.error << '\n';
+        for (const std::string& note : outcome.notes)
+            std::cout << "  " << note << '\n';
+        std::cout << outcome.text;
+        if (outcome.kind == Kind::Calculated || outcome.kind == Kind::OpenWindow)
+            printStack(calculator, useColour);
+    }
+
+    void printWarnings(const std::vector<std::string>& warnings)
+    {
+        for (const std::string& warning : warnings)
+            std::cerr << "Warning: " << warning << '\n';
+    }
+
+    // Lets the user carry on in the window, with the same stack, until it is closed.
+    void openWindow(Session& session, InputLine& input)
+    {
+        std::cout << "  Opening the window. Close it to go on here." << std::endl;
         try
         {
-            for (const auto& [name, text] : memory.read())
-            {
-                if (!calculator.restore(name, text))
-                    std::cerr << std::format("Warning: this saved item makes no sense and was left out: {} = {}\n", name, text);
-            }
+            showWindow(session, input);
         }
         catch (const std::runtime_error& error)
         {
-            std::cerr << "Warning: " << error.what() << '\n';
+            std::cout << "  Error: " << error.what() << '\n';
         }
     }
 
-    // Saves the registers and programs whenever they change, so that nothing is lost
-    // if the window is closed.
-    class MemorySaver
+    // CCalc ui. A program that the console waits for would keep it busy for as long as
+    // the window is open, so another one without a console shows the window.
+    int runWindow()
     {
-    public:
-        MemorySaver(const Calculator& calculator, const MemoryFile& memory)
-            : calculator_(calculator), memory_(memory), saved_(calculator.stored()) {}
-
-        void saveChanges()
+        try
         {
-            const MemoryFile::Values current = calculator_.stored();
-            if (current == saved_)
-                return;
-            try
+            if (GetConsoleCP() != 0)
             {
-                memory_.write(saved_, current);
-                saved_ = current;
-                failed_ = false;
+                startWindowAlone();
+                return 0;
             }
-            catch (const std::runtime_error& error)
-            {
-                if (!failed_)  // say so once, but keep trying
-                    std::cerr << "  Warning: " << error.what() << '\n';
-                failed_ = true;
-            }
+
+            Session session;
+            InputLine input(session.language());
+            std::string warnings;
+            for (const std::string& warning : session.restoreMemory())
+                warnings += (warnings.empty() ? "" : "   ") + warning;
+            showWindow(session, input, warnings);
+            return 0;
         }
-
-    private:
-        const Calculator& calculator_;
-        const MemoryFile& memory_;
-        MemoryFile::Values saved_;
-        bool failed_ = false;
-    };
-
-    // Dates start in the order that Windows uses for the user's region.
-    bool regionPutsDayFirst()
-    {
-        DWORD order = 0;  // 0 is month, day, year; 1 is day, month, year; 2 is year, month, day
-        const int read = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IDATE | LOCALE_RETURN_NUMBER,
-            reinterpret_cast<wchar_t*>(&order), sizeof(order) / sizeof(wchar_t));
-        return read > 0 && order == 1;
+        catch (const std::runtime_error& error)
+        {
+            std::cerr << "Error: " << error.what() << '\n';
+            return 1;
+        }
     }
 
     // Evaluates the command-line arguments as one line and prints the values left
-    // on the stack, one per line with level 1 last. Returns the exit code.
+    // on the stack, one per line with x last, or the rows of a matrix. If the line drew a
+    // graph, that comes first. Returns the exit code.
     int runArguments(int argc, char* argv[])
     {
         std::string arguments;
@@ -287,16 +261,18 @@ namespace
             arguments += ' ';
         }
 
-        const std::string line = normalize(arguments);
+        const std::string line = Session::normalize(arguments);
         if (line == "help" || line == "?" || line == "--help" || line == "-h" || line == "/?")
         {
-            printHelp();
+            std::cout << Session::help();
             return 0;
         }
+        if (line == "ui")
+            return runWindow();
 
-        Calculator calculator;
-        calculator.setDayFirst(regionPutsDayFirst());
-        restoreMemory(calculator, MemoryFile());
+        Session session;
+        printWarnings(session.restoreMemory());
+        Calculator& calculator = session.calculator();
         try
         {
             calculator.evaluate(line);
@@ -307,14 +283,21 @@ namespace
             return 1;
         }
 
-        if (const char name = calculator.waitingProgram())
+        if (const std::size_t stopped = calculator.stoppedAt())
         {
-            std::cerr << std::format("Error: program {} is still waiting for r/s\n", name);
+            std::cerr << std::format("Error: the program is still waiting for r/s, at line {}\n", calculator.lineNumber(stopped));
             return 1;
         }
 
+        if (calculator.drewGraph())
+            printGraph(*calculator.graph(), false);
         for (const Calculator::Entry& entry : calculator.stack())
-            std::cout << calculator.format(entry.value) << '\n';
+        {
+            if (entry.value.isMatrix())
+                std::cout << calculator.matrixText(entry.value.matrix());
+            else
+                std::cout << calculator.format(entry.value) << '\n';
+        }
         return 0;
     }
 }
@@ -324,57 +307,32 @@ int main(int argc, char* argv[])
     if (argc > 1)
         return runArguments(argc, argv);
 
-    Calculator calculator;
-    calculator.setDayFirst(regionPutsDayFirst());
     std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
 
-    LineEditor editor(highlight, complete, runsAtOnce, functionKeys());
-    const MemoryFile memory;
-    restoreMemory(calculator, memory);
-    MemorySaver saver(calculator, memory);
-    if (editor.interactive() && !calculator.stored().empty())
-        std::cout << "Your registers and programs from last time are here. Type mem to see them.\n";
+    Session session;
+    InputLine input(session.language());
+    LineEditor editor(input);
+    printWarnings(session.restoreMemory());
+    const Calculator& calculator = session.calculator();
+    if (editor.interactive() && session.hasMemory())
+        std::cout << "Your registers, matrices and programs from last time are here. Type mem to see them.\n";
 
-    std::string input;
-    while (editor.readLine(promptFor(calculator), input))
+    ProgramWatcher watcher(session.calculator(), editor.interactive());
+    std::string line;
+    while (editor.readLine(session.prompt(), line))
     {
-        std::string line = normalize(input);
-        if (line == "quit" || line == "exit")
+        watcher.start();
+        const Session::Outcome outcome = session.enter(line);
+        watcher.finish();
+        if (outcome.kind == Session::Outcome::Kind::Quit)
             break;
-        if (line == "help" || line == "?")
-        {
-            printHelp();
-            continue;
-        }
-        if (line == "mem")
-        {
-            const std::string stored = calculator.memoryList();
-            std::cout << (stored.empty() ? "  (nothing stored)\n" : stored);
-            continue;
-        }
-        if (line.empty())
-        {
-            if (calculator.stack().empty())
-                continue;
-            line = "dup";
-        }
-
-        const std::size_t dataBefore = calculator.dataCount();
-        try
-        {
-            calculator.evaluate(line);
-        }
-        catch (const CalcError& error)
-        {
-            std::cout << "  Error: " << error.what() << '\n';
-        }
-        if (const std::size_t count = calculator.dataCount(); count != dataBefore)
-            std::cout << std::format("  {} data point{}\n", count, count == 1 ? "" : "s");
-        std::cout << calculator.financialReport();
-        if (const char name = calculator.waitingProgram())
-            std::cout << std::format("  Program {} is waiting. Type r/s to go on.\n", name);
-        printStack(calculator, editor.interactive());
+        if (outcome.kind == Session::Outcome::Kind::OpenWindow)
+            openWindow(session, input);
+        printOutcome(outcome, calculator, editor.interactive());
         if (editor.interactive())
-            saver.saveChanges();
+        {
+            if (const std::string warning = session.saveMemory(); !warning.empty())
+                std::cerr << "  Warning: " << warning << '\n';
+        }
     }
 }

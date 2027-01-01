@@ -159,6 +159,7 @@ These are worth knowing:
 - CHS and EEX work on the number you are typing. With nothing typed, CHS changes the sign of X.
 - PREFIX shows all the digits of X.
 - P/R turns program mode on and off. The window then shows the lines of the program with their HP keycodes in place of the stack, and each key adds a line. SST and BST move by a line, and ← deletes one.
+- About shows which version this is. Click the address there to see the newest one.
 - On the Financial page, `f` and a digit set the number of decimal places. To show as many digits as needed again, type `std`.
 - The Financial page has [a program of its own](#programs-of-the-hp-12c). The stack and the registers are the same on both pages.
 
@@ -945,7 +946,7 @@ Give CCalc an expression and it prints the result and exits:
 35
 ```
 
-If several values are left on the stack, each is printed on its own line with X last. Commands such as `pv` and `%` leave their numbers on the stack, so use `clear` before the last step, as in the loan above, to print only the answer. Errors go to standard error and the exit code is 1; otherwise it is 0. `CCalc --help` prints the list of commands.
+If several values are left on the stack, each is printed on its own line with X last. Commands such as `pv` and `%` leave their numbers on the stack, so use `clear` before the last step, as in the loan above, to print only the answer. Errors go to standard error and the exit code is 1; otherwise it is 0. `CCalc --help` prints the list of commands, and `CCalc --version` the version.
 
 Some shells give special meaning to characters that CCalc uses. Put the expression in quotes, as in `CCalc "2 10^"`, if it contains `^` in cmd, or `*` or `/` in Git Bash. PowerShell needs no quotes for any of the operators. In all of them, `re<>im` and any test that contains `<`, `>` or `!` need quotes. In a batch file, `%` has to be typed twice, or you can use `rate` in place of `i%`.
 
@@ -1240,6 +1241,7 @@ These only work alone on a line.
 | `ui` | open [the window](#the-window) |
 | `guide` | open [this guide](#this-guide-in-the-window) in the window |
 | `help`, `?` | list the commands |
+| `about`, `version` | show the version of CCalc and its licence |
 | `quit`, `exit` | leave the calculator |
 
 ## Precision
@@ -1285,6 +1287,8 @@ The program is then `x64\Release\CCalc.exe`. For a 32-bit build use `/p:Platform
 
 Release builds include the Visual C++ runtime, so `CCalc.exe` can be copied to another PC and run there by itself.
 
+The version number is in `Version.h`. Change it there before a release.
+
 The x64 Release build also signs the program when the author's signing script is on the PC. Anywhere else it skips that step, and the program works the same without a signature.
 
 ## The source
@@ -1315,7 +1319,8 @@ The x64 Release build also signs the program when the author's signing script is
 | `Canvas.h`, `Canvas.cpp` | draws boxes, lines and text in the window |
 | `Window.h`, `Window.cpp` | the window: where everything is, the mouse and the keyboard |
 | `main.cpp` | the console, and the command-line arguments |
-| `CCalc.rc`, `CCalc.ico` | the program's icon, and this file, so that the program contains it |
+| `Version.h` | the version number |
+| `CCalc.rc`, `CCalc.ico` | the program's icon, the details that Windows shows for the file, and this file, so that the program contains it |
 
 To add a function, add a line to the table in `Calculator::commands()`. Help, colouring and completion pick it up from there:
 

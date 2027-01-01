@@ -1,6 +1,7 @@
 #include "Session.h"
 
 #include "Keypad.h"
+#include "Version.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,6 +21,8 @@ namespace
     constexpr Calculator::Suggestion LineCommands[] = {
         { "help", "list the commands" },
         { "guide", "open the full guide, with examples" },
+        { "about", "show the version and the licence" },
+        { "version", "show the version and the licence" },
         { "mem", "show what is stored" },
         { "list", "show the lines of the program" },
         { "graph", "show the graph again" },
@@ -212,6 +215,8 @@ Session::Outcome Session::run(const std::string& input)
         return { .kind = Kind::OpenWindow, .showsGuide = true };
     if (line == "help" || line == "?")
         return { Kind::Text, help() };
+    if (line == "about" || line == "version")
+        return { Kind::Text, about() };
     if (line == "mem")
     {
         const std::string stored = calculator_.memoryList();
@@ -300,6 +305,22 @@ std::string Session::saveMemory()
     return {};
 }
 
+std::string Session::version()
+{
+    return "CCalc " CCALC_VERSION;
+}
+
+std::string Session::about()
+{
+    return
+        "  " + version() + "\n"
+        "  An RPN calculator for Windows that follows the HP-15C and HP-12C\n"
+        "  " CCALC_COPYRIGHT ", MIT License\n"
+        "\n"
+        "  The newest version is at\n"
+        "  https://github.com/DTBob/CCalc/releases/latest\n";
+}
+
 std::string Session::help()
 {
     return
@@ -370,12 +391,14 @@ std::string Session::help()
         "  ui         open a window with keys to click, like an HP-15C or HP-12C\n"
         "  guide      open the full guide, with examples, in the window\n"
         "  help, ?    this list\n"
+        "  about      show the version and the licence; version does the same\n"
         "  quit, exit leave the calculator\n"
         "\n"
         "From a command prompt, ccalc 100 200 + prints 300 and exits. Put the\n"
         "expression in quotes if it uses characters special to your shell, such\n"
         "as ^ in cmd or * in bash:  ccalc \"2 10^\"\n"
         "ccalc ui opens the window without keeping the command prompt busy, and\n"
-        "ccalc guide does the same with the guide in it.\n"
+        "ccalc guide does the same with the guide in it. ccalc --version prints\n"
+        "the version.\n"
         "\n";
 }

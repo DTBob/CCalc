@@ -203,6 +203,7 @@
     <ClInclude Include="ScrollBar.h" />
     <ClInclude Include="Session.h" />
     <ClInclude Include="TextGraph.h" />
+    <ClInclude Include="Version.h" />
     <ClInclude Include="Window.h" />
   </ItemGroup>
   <ItemGroup>

@@ -267,6 +267,16 @@ namespace
             std::cout << Session::help();
             return 0;
         }
+        if (line == "about" || line == "version")
+        {
+            std::cout << Session::about();
+            return 0;
+        }
+        if (line == "--version" || line == "-v")
+        {
+            std::cout << Session::version() << '\n';
+            return 0;
+        }
         if (line == "ui" || line == "guide")
             return runWindow(line == "guide");
 
@@ -307,7 +317,7 @@ int main(int argc, char* argv[])
     if (argc > 1)
         return runArguments(argc, argv);
 
-    std::cout << "CCalc - RPN calculator. Type help for commands, quit to leave.\n";
+    std::cout << Session::version() << " - RPN calculator. Type help for commands, quit to leave.\n";
 
     Session session;
     InputLine input(session.language());

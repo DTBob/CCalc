@@ -106,7 +106,9 @@ namespace
         float width;
     };
     constexpr Button Buttons[] = { { L"All digits", "std", 78.0f }, { L"Help", "help", 48.0f }, { L"Guide", "guide", 52.0f },
-        { L"Graph", "graph", 54.0f }, { L"Plot", "plot", 46.0f } };
+        { L"Graph", "graph", 54.0f }, { L"Plot", "plot", 46.0f }, { L"About", "about", 54.0f } };
+
+    constexpr Canvas::Style HelpStyle{ .size = 14.0f, .colour = MessageColour, .font = Font::Digits };
 
     std::wstring widen(std::string_view text)
     {
@@ -122,6 +124,19 @@ namespace
         for (const wchar_t c : text)
             result += c < 256 ? static_cast<char>(c) : '?';
         return result;
+    }
+
+    // For the text that a command shows over the keys.
+    std::wstring helpTitleOf(std::string_view command)
+    {
+        const std::string name = Session::normalize(std::string(command));
+        if (name == "mem")
+            return L"CCalc memory";
+        if (name == "list")
+            return L"CCalc program";
+        if (name == "about" || name == "version")
+            return L"About CCalc";
+        return name == "help" || name == "?" ? L"CCalc commands" : L"";
     }
 
     // What some parts of Windows need for as long as they are in use.
@@ -194,7 +209,7 @@ namespace
         {
             enum class Kind
             {
-                None, Page, Button, Input, Option, ScrollBar, HelpText, HelpPrint, Graph, GraphButton,
+                None, Page, Button, Input, Option, ScrollBar, HelpText, HelpLink, HelpPrint, Graph, GraphButton,
                 Guide, GuideButton, Chapter, Link, Key
             };
 
@@ -229,7 +244,7 @@ namespace
 
         Layout layout() const;
         Area pageArea(int page) const;
-        int buttonCount() const;
+        bool hasButton(int button) const;
         Area buttonArea(int button) const;
         Area keyArea(const Layout& layout, std::size_t key) const;
         Area optionsArea(const Layout& layout) const;
@@ -237,6 +252,7 @@ namespace
         int optionsShown() const;
         int helpLines(const Layout& layout) const;
         Area helpPrintArea(const Layout& layout) const;
+        std::optional<Area> helpLinkArea(const Layout& layout, int line) const;
         ScrollBar scrollBar(const Layout& layout, Bar bar) const;
         Target targetAt(const Layout& layout, float x, float y) const;
         const std::vector<Calculator::Entry>& shownStack() const;
@@ -298,7 +314,7 @@ namespace
 
         std::string message_;
         bool isError_ = false;
-        std::vector<std::wstring> help_;  // the answer to help, mem or list, over the keys; empty if closed
+        std::vector<std::wstring> help_;  // the answer to help, about, mem or list, over the keys; empty if closed
         std::wstring helpTitle_;          // of its pages when it is printed
         int helpTop_ = 0;                 // the first line of it that shows
         int firstOption_ = 0;             // the first completion that shows
@@ -532,7 +548,7 @@ namespace
         case WM_SETCURSOR:
         {
             const LPCWSTR cursor = hovered_.kind == Target::Kind::Input ? IDC_IBEAM : hovered_.kind == Target::Kind::Graph ? IDC_CROSS
-                : hovered_.kind == Target::Kind::Link ? IDC_HAND : nullptr;
+                : hovered_.kind == Target::Kind::Link || hovered_.kind == Target::Kind::HelpLink ? IDC_HAND : nullptr;
             if (LOWORD(lParam) == HTCLIENT && cursor)
             {
                 SetCursor(LoadCursorW(nullptr, cursor));
@@ -613,17 +629,17 @@ namespace
         return { Margin + page * 104.0f, 10.0f, 98.0f, 32.0f };
     }
 
-    // The last one, for a new graph, needs programs with labels.
-    int Window::buttonCount() const
+    // Plot, for a new graph, needs programs with labels.
+    bool Window::hasButton(int button) const
     {
-        return static_cast<int>(std::size(Buttons)) - (keypad_.page() == Keypad::Page::Financial ? 1 : 0);
+        return keypad_.page() != Keypad::Page::Financial || std::string_view(Buttons[button].command) != "plot";
     }
 
     Area Window::buttonArea(int button) const
     {
         float left = pageArea(1).right() + Margin;
         for (int i = 0; i < button; ++i)
-            left += Buttons[i].width + 6.0f;
+            left += hasButton(i) ? Buttons[i].width + 6.0f : 0.0f;
         return { left, 13.0f, Buttons[button].width, 26.0f };
     }
 
@@ -668,6 +684,18 @@ namespace
         return { area.right() - ScrollBar::Width - Gap - Width, area.y + 10.0f, Width, 24.0f };
     }
 
+    // The web address on a line of the help, if there is one.
+    std::optional<Area> Window::helpLinkArea(const Layout& layout, int line) const
+    {
+        const std::size_t begin = help_[line].find(L"https://");
+        if (begin == std::wstring::npos)
+            return std::nullopt;
+        const Area inner = lowerArea(layout).inset(18.0f, HelpPadding);
+        const float character = canvas_->widthOf(L"0", HelpStyle);
+        return Area{ inner.x + begin * character, inner.y + (line - helpTop_) * HelpLineHeight,
+            (help_[line].size() - begin) * character, HelpLineHeight };
+    }
+
     ScrollBar Window::scrollBar(const Layout& layout, Bar bar) const
     {
         const auto inLines = [](const Area& area, std::size_t total, int shown, int top)
@@ -698,9 +726,9 @@ namespace
             if (pageArea(page).contains(x, y))
                 return { Kind::Page, page };
         }
-        for (int button = 0; button < buttonCount(); ++button)
+        for (int button = 0; button < static_cast<int>(std::size(Buttons)); ++button)
         {
-            if (buttonArea(button).contains(x, y))
+            if (hasButton(button) && buttonArea(button).contains(x, y))
                 return { Kind::Button, button };
         }
         if (layout.input.contains(x, y))
@@ -719,6 +747,11 @@ namespace
                 return on(Bar::Help);
             if (helpPrintArea(layout).contains(x, y))
                 return { Kind::HelpPrint };
+            for (int line = helpTop_; line < std::min(helpTop_ + helpLines(layout), static_cast<int>(help_.size())); ++line)
+            {
+                if (const std::optional<Area> link = helpLinkArea(layout, line); link && link->contains(x, y))
+                    return { Kind::HelpLink, line };
+            }
             return { area.contains(x, y) ? Kind::HelpText : Kind::None };
         }
         if (panel_ == Panel::Guide)
@@ -811,8 +844,10 @@ namespace
             canvas_->text(page == 1 ? L"Financial" : L"Scientific", pageArea(page), { .size = 14.0f, .align = Align::Centre });
         }
 
-        for (int button = 0; button < buttonCount(); ++button)
+        for (int button = 0; button < static_cast<int>(std::size(Buttons)); ++button)
         {
+            if (!hasButton(button))
+                continue;
             const bool isHovered = hovered_ == Target{ Target::Kind::Button, button };
             canvas_->fill(buttonArea(button), isHovered ? brighter(OtherPage) : OtherPage, 5.0f);
             canvas_->text(Buttons[button].label, buttonArea(button), { .size = 12.5f, .colour = QuietColour, .align = Align::Centre });
@@ -822,7 +857,7 @@ namespace
         std::wstring settings = (keypad_.user() ? L"USER   " : L"") + widen(calculator.displaySetting());
         if (financial)
             settings += calculator.dayFirst() ? L"   Dates as dd.mmyyyy" : L"   Dates as mm.ddyyyy";
-        const float left = buttonArea(buttonCount() - 1).right() + Margin;
+        const float left = buttonArea(static_cast<int>(std::size(Buttons)) - 1).right() + Margin;
         canvas_->text(settings, { left, 10.0f, layout.width - Margin - left, 32.0f }, { .colour = QuietColour, .align = Align::Right });
     }
 
@@ -1131,12 +1166,19 @@ namespace
         const Area area = lowerArea(layout);
         canvas_->fill(area, DisplayBackground, 8.0f);
         const Area inner = area.inset(18.0f, HelpPadding);
-        const Style style{ .size = 14.0f, .colour = MessageColour, .font = Font::Digits };
         const int count = static_cast<int>(help_.size());
         const int shown = helpLines(layout);
         helpTop_ = std::clamp(helpTop_, 0, std::max(count - shown, 0));
         for (int i = helpTop_; i < std::min(helpTop_ + shown, count); ++i)
+        {
+            const std::optional<Area> link = helpLinkArea(layout, i);
+            Style style = HelpStyle;
+            if (link)
+                style.colour = hovered_ == Target{ Target::Kind::HelpLink, i } ? brighter(BlueLabel) : BlueLabel;
             canvas_->text(help_[i], { inner.x, inner.y + (i - helpTop_) * HelpLineHeight, inner.width, HelpLineHeight }, style);
+            if (link)
+                canvas_->fill({ link->x, link->bottom() - 2.0f, link->width, 1.0f }, style.colour);
+        }
         const bool isHovered = hovered_.kind == Target::Kind::HelpPrint;
         canvas_->fill(helpPrintArea(layout), isHovered ? brighter(OtherPage) : OtherPage, 5.0f);
         canvas_->text(L"Print", helpPrintArea(layout), { .size = 12.5f, .colour = QuietColour, .align = Align::Centre });
@@ -1367,6 +1409,7 @@ namespace
         {
             const std::string_view command = Buttons[target.index].command;
             const bool isOpen = !help_.empty();
+            const bool closesItself = isOpen && helpTitle_ == helpTitleOf(command);
             keypad_.cancelShift();
             if (command != "std")
                 closeHelp();
@@ -1379,7 +1422,7 @@ namespace
             {
                 showKeys();
             }
-            else if (command != "help" || !isOpen)
+            else if (!closesItself)
             {
                 runLine(std::string(command));
             }
@@ -1420,6 +1463,9 @@ namespace
             break;
         case Target::Kind::HelpText:
             closeHelp();
+            break;
+        case Target::Kind::HelpLink:
+            openAddress(help_[target.index].substr(help_[target.index].find(L"https://")));
             break;
         case Target::Kind::HelpPrint:
             print();
@@ -1706,7 +1752,7 @@ namespace
             }
             const std::wstring text = widen(outcome.text);
             help_.clear();
-            helpTitle_ = line == "mem" ? L"CCalc memory" : line == "list" ? L"CCalc program" : L"CCalc commands";
+            helpTitle_ = helpTitleOf(line);
             helpTop_ = 0;
             for (std::size_t begin = text.starts_with(L'\n'); begin < text.size();)
             {

@@ -21,7 +21,7 @@ public:
             Nothing,     // the line and the stack are both empty
             Calculated,  // the stack is worth showing again
             Program,     // in program mode, so that a line of the program is
-            Text,        // help, mem or list
+            Text,        // help, about, mem or list
             OpenWindow,
             Quit
         };
@@ -70,6 +70,12 @@ public:
     static std::string normalize(const std::string& line);
 
     static std::string help();
+
+    // Such as "CCalc 1.6.0".
+    static std::string version();
+
+    // The version, the licence and where to get a newer one.
+    static std::string about();
 
 private:
     std::string programLine(std::size_t line, const Calculator::Step& step) const;
